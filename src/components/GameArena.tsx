@@ -18,6 +18,7 @@ import {
   DIFFICULTIES,
   INITIAL_RIDDLES,
   LANGUAGES,
+  RIDDLE_PAID_PLAY_ENABLED,
   STAGE_RULES,
 } from '../data/riddles';
 import { ThemeConfig } from '../data/themes';
@@ -388,10 +389,11 @@ export function GameArena({
               <div className="rounded-xl overflow-hidden border border-current/10 grid grid-cols-1 sm:grid-cols-12 items-center">
                 <div className="sm:col-span-7 p-4 space-y-1">
                   <p className={`text-xs font-bold uppercase tracking-wider ${theme.accentTextClass}`}>
-                    {INITIAL_RIDDLES.length}+ énigmes multilingues · Renouvellement infini
+                    {INITIAL_RIDDLES.length} énigmes multilingues
+                    {!RIDDLE_PAID_PLAY_ENABLED && ' · Mode gratuit'}
                   </p>
                   <h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight">
-                    Jeu Phonétique FCFA
+                    Jeu Phonétique{RIDDLE_PAID_PLAY_ENABLED && ' FCFA'}
                   </h1>
                 </div>
                 <div className="sm:col-span-5 h-28 sm:h-full">
@@ -468,7 +470,8 @@ export function GameArena({
                     >
                       <div className="text-sm font-bold">{st.label}</div>
                       <div className="text-xs opacity-80 mt-0.5 font-mono-tabular">
-                        {st.questionCount} questions · x{st.multiplier}
+                        {st.questionCount} questions
+                        {RIDDLE_PAID_PLAY_ENABLED && ` · x${st.multiplier}`}
                       </div>
                     </button>
                   ))}
@@ -476,7 +479,11 @@ export function GameArena({
               </div>
 
               {/* Montant de la mise */}
-              <div className="space-y-2">
+              <fieldset
+                className="space-y-2"
+                hidden={!RIDDLE_PAID_PLAY_ENABLED}
+                disabled={!RIDDLE_PAID_PLAY_ENABLED}
+              >
                 <div className="flex items-center justify-between gap-2">
                   <label htmlFor="solo-stake-input" className="text-sm font-semibold">
                     4. Mise en FCFA (0 = Mode gratuit en points)
@@ -557,16 +564,16 @@ export function GameArena({
                     jouer immédiatement en mode gratuit (0 FCFA).
                   </p>
                 )}
-              </div>
+              </fieldset>
 
               <button
                 type="button"
-                disabled={stakeInvalid}
+                disabled={RIDDLE_PAID_PLAY_ENABLED && stakeInvalid}
                 onClick={onStartOrRegenerate}
                 className={`w-full inline-flex items-center justify-center gap-2 rounded-xl px-6 py-4 text-base font-bold transition-colors cursor-pointer min-h-[52px] disabled:opacity-50 ${theme.accentBgClass} ${theme.accentHoverClass}`}
               >
                 <span>
-                  {parsedInputStake > 0
+                  {RIDDLE_PAID_PLAY_ENABLED && parsedInputStake > 0
                     ? `Bloquer ${formatFcfa(parsedInputStake)} et lancer la partie`
                     : 'Lancer la partie gratuite (Points)'}
                 </span>
@@ -580,11 +587,11 @@ export function GameArena({
             >
               <div className="space-y-4">
                 <h2 className="font-display text-xl font-bold">
-                  Contrat de partie avant lancement
+                  {RIDDLE_PAID_PLAY_ENABLED ? 'Contrat de partie avant lancement' : 'Règles de la partie gratuite'}
                 </h2>
 
                 <dl className={`rounded-xl border p-4 space-y-2.5 text-sm ${theme.cardMutedClass}`}>
-                  <div className="flex justify-between gap-2">
+                  <div className="flex justify-between gap-2" hidden={!RIDDLE_PAID_PLAY_ENABLED}>
                     <dt className={theme.textSecondaryClass}>Mise engagée</dt>
                     <dd className="font-mono-tabular font-bold">
                       {stakeFcfa > 0 ? formatFcfa(stakeFcfa) : '0 FCFA (Gratuit)'}
@@ -596,7 +603,7 @@ export function GameArena({
                       {activeStageRule.questionCount} énigmes ({selectedDifficulty})
                     </dd>
                   </div>
-                  <div className="flex justify-between gap-2">
+                  <div className="flex justify-between gap-2" hidden={!RIDDLE_PAID_PLAY_ENABLED}>
                     <dt className={theme.textSecondaryClass}>Multiplicateur</dt>
                     <dd className="font-mono-tabular font-semibold">
                       x{activeStageRule.multiplier}
@@ -605,7 +612,7 @@ export function GameArena({
                   <div className="flex justify-between gap-2 pt-2 border-t border-current/15">
                     <dt className="font-semibold">Gain potentiel</dt>
                     <dd className="font-mono-tabular text-lg font-extrabold text-emerald-600 dark:text-emerald-400">
-                      {stakeFcfa > 0
+                      {RIDDLE_PAID_PLAY_ENABLED && stakeFcfa > 0
                         ? formatFcfa(previewPotentialWin)
                         : `${activeStageRule.questionCount * 10} pts gratuits`}
                     </dd>
@@ -621,21 +628,22 @@ export function GameArena({
                     sur {activeStageRule.questionCount} (mot exact + langue
                     d’origine).
                   </p>
-                  <p>
+                  <p hidden={!RIDDLE_PAID_PLAY_ENABLED}>
                     <strong>Conditions de perte :</strong> si le score est
                     inférieur à {activeStageRule.minCorrectToWin}/
                     {activeStageRule.questionCount}, la mise engagée est
                     comptabilisée en perte.
                   </p>
                   <p>
-                    <strong>Séparation stricte :</strong> les points gratuits ne
-                    sont jamais convertibles en FCFA ; seuls les gains de mises
-                    réelles sont retirables.
+                    Les points gratuits ne sont pas convertibles en FCFA.
                   </p>
                 </div>
               </div>
 
-              <div className={`pt-4 border-t text-xs ${theme.borderClass} ${theme.textSecondaryClass}`}>
+              <div
+                hidden={!RIDDLE_PAID_PLAY_ENABLED}
+                className={`pt-4 border-t text-xs ${theme.borderClass} ${theme.textSecondaryClass}`}
+              >
                 Plafond de gains journaliers :{' '}
                 <strong>{formatFcfa(config.dailyWinCapFcfa)}</strong>
               </div>
@@ -671,6 +679,7 @@ export function GameArena({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                hidden={!RIDDLE_PAID_PLAY_ENABLED}
                 onClick={() => setAssistOpen((v) => !v)}
                 className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs sm:text-sm font-semibold cursor-pointer min-h-[40px] ${theme.buttonSecondaryClass}`}
               >
@@ -702,7 +711,7 @@ export function GameArena({
             </div>
           </div>
 
-          {assistOpen && (
+          {RIDDLE_PAID_PLAY_ENABLED && assistOpen && (
             <div className={`rounded-2xl border p-5 space-y-3 ${theme.cardClass}`}>
               <div className="flex items-center justify-between gap-2">
                 <h3 className="font-display text-base font-bold">

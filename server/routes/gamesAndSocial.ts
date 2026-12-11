@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import {
   generateRoundRiddles,
+  RIDDLE_PAID_PLAY_ENABLED,
   STAGE_RULES,
 } from '../../src/data/riddles.ts';
 import type {
@@ -35,6 +36,8 @@ import { pushRealtimeEvent } from '../ws.ts';
 
 export const gamesAndSocialRouter = Router();
 
+const FREE_ONLY_MESSAGE = 'Les énigmes et les duels sont disponibles uniquement en mode gratuit.';
+
 function getCustomRiddlesFromDb(): Riddle[] {
   const rows = db
     .prepare('SELECT * FROM custom_riddles WHERE enabled = 1')
@@ -51,13 +54,7 @@ function getCustomRiddlesFromDb(): Riddle[] {
 }
 
 function getStageRule(_difficulty: Difficulty | 'Mixte', stage: number) {
-  const rule = STAGE_RULES.find((s) => s.stage === stage) ?? STAGE_RULES[0];
-  return { 
-    ...rule, 
-    questionCount: rule.count, 
-    minCorrectToWin: rule.minCorrect,
-    multiplier: 1.5 
-  };
+  return STAGE_RULES.find((rule) => rule.stage === stage) ?? STAGE_RULES[0];
 }
 
 gamesAndSocialRouter.get('/riddles/custom', requireAuth, (_req, res) => {
@@ -80,12 +77,24 @@ gamesAndSocialRouter.post(
       idempotencyKey,
     } = req.body ?? {};
 
+    const parsedStake = Math.floor(Number(stakeFcfa) || 0);
+    if (!RIDDLE_PAID_PLAY_ENABLED && parsedStake !== 0) {
+      res.status(403).json({ error: FREE_ONLY_MESSAGE });
+      return;
+    }
+
     const idem = String(idempotencyKey ?? '').trim() || crypto.randomUUID();
     const existingSession = db
       .prepare('SELECT * FROM game_sessions WHERE idempotency_key = ? AND host_user_id = ?')
       .get(idem, userId) as Record<string, unknown> | undefined;
 
     if (existingSession) {
+      if (!RIDDLE_PAID_PLAY_ENABLED && Number(existingSession.stake_fcfa) !== 0) {
+        res.status(409).json({
+          error: 'Cette partie payante ne peut pas reprendre. Annulez-la pour récupérer la mise.',
+        });
+        return;
+      }
       const existingRiddles = JSON.parse(String(existingSession.riddles_json)) as Riddle[];
       const existingDiff = String(existingSession.difficulty) as Difficulty | 'Mixte';
       const existingRule = getStageRule(existingDiff, Number(existingSession.stage));
@@ -111,7 +120,6 @@ gamesAndSocialRouter.post(
       return;
     }
 
-    const parsedStake = Math.floor(Number(stakeFcfa) || 0);
     const parsedStage = Math.max(1, Math.min(3, Number(stage) || 1));
     const diff = (difficulty as Difficulty | 'Mixte') || 'Mixte';
     const cat = (category as RiddleCategory) || 'Toutes';
@@ -268,9 +276,16 @@ gamesAndSocialRouter.post(
       return;
     }
 
+    const stake = Number(session.stake_fcfa);
+    if (!RIDDLE_PAID_PLAY_ENABLED && stake !== 0) {
+      res.status(409).json({
+        error: 'Cette partie payante ne peut pas être évaluée. Annulez-la pour récupérer la mise.',
+      });
+      return;
+    }
+
     const riddles = JSON.parse(String(session.riddles_json)) as Riddle[];
     const submitted = Array.isArray(answers) ? answers : [];
-    const stake = Number(session.stake_fcfa);
     const diff = String(session.difficulty) as Difficulty | 'Mixte';
     const stage = Number(session.stage);
     const rule = getStageRule(diff, stage);
@@ -694,6 +709,10 @@ gamesAndSocialRouter.post(
     const cleanGuestId = guestUserId ? String(guestUserId).trim() : null;
     const idem = String(idempotencyKey ?? '').trim() || crypto.randomUUID();
     const parsedStake = Math.floor(Number(stakeFcfa) || 0);
+    if (!RIDDLE_PAID_PLAY_ENABLED && parsedStake !== 0) {
+      res.status(403).json({ error: FREE_ONLY_MESSAGE });
+      return;
+    }
     const cfg = getFinancialConfig();
 
     if (cleanGuestId === userId) {
@@ -858,6 +877,10 @@ gamesAndSocialRouter.post(
     }
 
     const stake = Number(duel.stake_fcfa);
+    if (!RIDDLE_PAID_PLAY_ENABLED && stake !== 0) {
+      res.status(403).json({ error: FREE_ONLY_MESSAGE });
+      return;
+    }
     const cfg = getFinancialConfig();
     if (stake > 0) {
       if (!isRealMoneyRegulatoryReady(cfg)) {
@@ -1145,6 +1168,10 @@ gamesAndSocialRouter.post(
   '/assistance/invite',
   requireAuth,
   (req: AuthedRequest, res) => {
+    if (!RIDDLE_PAID_PLAY_ENABLED) {
+      res.status(403).json({ error: 'L’assistance payante est indisponible en mode gratuit.' });
+      return;
+    }
     const userId = String(req.authUser!.id);
     const { gameSessionId, helperId, idempotencyKey } = req.body ?? {};
     const idem = String(idempotencyKey ?? '').trim() || crypto.randomUUID();

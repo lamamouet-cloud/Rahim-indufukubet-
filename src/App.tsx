@@ -18,6 +18,7 @@ import { WalletDepositModal } from './components/WalletDepositModal';
 import { WalletView } from './components/WalletView';
 import { WithdrawPage } from './components/WithdrawPage';
 import { THEMES } from './data/themes';
+import { RIDDLE_PAID_PLAY_ENABLED } from './data/riddles';
 import {
   BonusWithdrawalRecord,
   DepositRecord,
@@ -465,7 +466,7 @@ export default function App() {
           category: selectedCategory,
           difficulty: selectedDifficulty,
           stage: selectedStage,
-          stakeFcfa,
+          stakeFcfa: RIDDLE_PAID_PLAY_ENABLED ? stakeFcfa : 0,
           seenIds: Array.from(seenIdsRef.current),
           seed: generationSeedRef.current,
           idempotencyKey: crypto.randomUUID(),
