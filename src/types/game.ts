@@ -18,6 +18,7 @@ export type GameScreen =
   | 'HOME'
   | 'LIVE'
   | 'SPORTS'
+  | 'ANALYTICS'
   | 'ESPORTS'
   | 'FIFA'
   | 'CASINO'
@@ -30,6 +31,7 @@ export type GameScreen =
   | 'DUEL'
   | 'WALLET'
   | 'WITHDRAW'
+  | 'REFERRALS'
   | 'HISTORY'
   | 'PROFILE'
   | 'ADMIN';
@@ -315,6 +317,32 @@ export interface LiveMatchEvent {
   createdAt: string;
 }
 
+export interface TeamStatsSummary {
+  played: number | null;
+  wins: number | null;
+  draws: number | null;
+  losses: number | null;
+  goalsFor: number | null;
+  goalsAgainst: number | null;
+  avgCorners: number | null;
+  avgYellowCards: number | null;
+  recentForm: string | null;
+}
+
+export interface H2HMeetingRecord {
+  date: string;
+  competition: string;
+  homeTeam: string;
+  awayTeam: string;
+  homeScore: number | null;
+  awayScore: number | null;
+}
+
+export interface DataSourceLink {
+  title: string;
+  uri: string;
+}
+
 export interface FootballMatch {
   id: string;
   externalId: string | null;
@@ -355,7 +383,24 @@ export interface FootballMatch {
   awayCorners: number | null;
   firstCornerTeam: 'HOME' | 'AWAY' | 'NONE' | null;
   yellowCards: number | null;
+  yellowCardsHome?: number | null;
+  yellowCardsAway?: number | null;
   redCards: number | null;
+  redCardsHome?: number | null;
+  redCardsAway?: number | null;
+  possessionHome?: number | null;
+  possessionAway?: number | null;
+  shotsOnTargetHome?: number | null;
+  shotsOnTargetAway?: number | null;
+  teamStats?: { home: TeamStatsSummary; away: TeamStatsSummary } | null;
+  h2hHistory?: H2HMeetingRecord[];
+  performanceAnalysis?: string | null;
+  predictedOutcome?: string | null;
+  predictedScore?: string | null;
+  confidenceLevel?: 'HAUTE' | 'MOYENNE' | 'FAIBLE' | null;
+  confidencePercent?: number | null;
+  dataSources?: DataSourceLink[];
+  lastRefreshedAt?: string | null;
   scorers: string[];
   players: string[];
   playerProfiles: PlayerProfile[];
@@ -442,7 +487,13 @@ export interface SystemHealthReport {
     totalMatches: number;
     liveMatches: number;
     scheduledMatches: number;
+    decemberWindowMatches?: number;
+    pendingProposals?: number;
     matchesWithVerifiedOdds: number;
+    totalPredictions?: number;
+    activeUsersCount?: number;
+    referralsCount?: number;
+    backupsCount?: number;
     openTickets: number;
     pendingVerificationTickets: number;
     pendingDeposits: number;
@@ -894,6 +945,8 @@ export interface MatchProposalRecord {
   id: string;
   fingerprint: string;
   externalId: string | null;
+  submittedByUserId?: string | null;
+  submittedByUsername?: string | null;
   sportType: SportDivision;
   competitionId: string;
   competitionName: string;
@@ -910,6 +963,29 @@ export interface MatchProposalRecord {
   reliabilityLabel: 'HAUTE' | 'MOYENNE' | 'FAIBLE';
   rawOddsJson: string;
   markets: FootballOddsSelection[];
+  homeScore?: number | null;
+  awayScore?: number | null;
+  halfTimeHome?: number | null;
+  halfTimeAway?: number | null;
+  yellowCardsHome?: number | null;
+  yellowCardsAway?: number | null;
+  redCardsHome?: number | null;
+  redCardsAway?: number | null;
+  cornersHome?: number | null;
+  cornersAway?: number | null;
+  possessionHome?: number | null;
+  possessionAway?: number | null;
+  shotsOnTargetHome?: number | null;
+  shotsOnTargetAway?: number | null;
+  teamStats?: { home: TeamStatsSummary; away: TeamStatsSummary } | null;
+  h2hHistory?: H2HMeetingRecord[];
+  performanceAnalysis?: string | null;
+  predictedOutcome?: string | null;
+  predictedScore?: string | null;
+  confidenceLevel?: 'HAUTE' | 'MOYENNE' | 'FAIBLE' | null;
+  confidencePercent?: number | null;
+  dataSources?: DataSourceLink[];
+  lastRefreshedAt?: string | null;
   duplicateOfId: string | null;
   coherenceWarnings: string[];
   approvalStatus: MatchApprovalStatus;
@@ -919,6 +995,35 @@ export interface MatchProposalRecord {
   publishedMatchId: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface UserMatchPrediction {
+  id: string;
+  userId: string;
+  username?: string;
+  matchId: string;
+  matchLabel: string;
+  competitionName: string;
+  kickoffAt: string;
+  predictedOutcome: 'HOME' | 'DRAW' | 'AWAY';
+  predictedScoreHome: number | null;
+  predictedScoreAway: number | null;
+  predictedTotalCorners: number | null;
+  predictedYellowCards: number | null;
+  predictedRedCards: number | null;
+  predictedHalfTime: 'HOME' | 'DRAW' | 'AWAY' | null;
+  note: string;
+  status: 'EN_ATTENTE' | 'EXACT' | 'VALIDEE' | 'MANQUEE';
+  pointsEarned: number;
+  createdAt: string;
+  settledAt: string | null;
+}
+
+export interface DatabaseBackupInfo {
+  filename: string;
+  sizeBytes: number;
+  createdAt: string;
+  isPreUpdate: boolean;
 }
 
 export interface MatchDecisionHistoryEntry {
@@ -943,7 +1048,11 @@ export interface SuperAdminDashboardSummary {
     refusedProposals: number;
     suspendedProposals: number;
     publishedMatches: number;
+    decemberWindowMatches?: number;
     monitoredCompetitions: number;
+    predictionsCount?: number;
+    referralsPreservedCount?: number;
+    backupsCount?: number;
     lastSyncAt: string | null;
     searchEngineActive: boolean;
     activeAlertsCount: number;

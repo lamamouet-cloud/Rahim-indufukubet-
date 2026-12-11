@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { AdminDashboard } from './components/AdminDashboard';
 import { AiAssistantDrawer } from './components/AiAssistantDrawer';
+import { ArcadeHub } from './components/ArcadeHub';
 import { AuthScreen } from './components/AuthScreen';
 import { CasinoHub } from './components/CasinoHub';
+import { CommunityHub } from './components/CommunityHub';
 import { ConfettiCanvas } from './components/ConfettiCanvas';
 import { CouponPanel } from './components/CouponPanel';
 import { DuelArena } from './components/DuelArena';
@@ -40,7 +42,14 @@ import {
   WalletSummary,
   WithdrawalRecord,
 } from './types/game';
-import { apiRequest, getAuthToken, setAuthToken } from './utils/api';
+import { auth, firebaseSignOut, syncFirebaseUserProfile } from './lib/firebase';
+import {
+  apiRequest,
+  getAuthToken,
+  getCachedUser,
+  setAuthToken,
+  setCachedUser,
+} from './utils/api';
 import { soundEngine } from './utils/sound';
 
 const DEFAULT_CONFIG: FinancialConfig = {
@@ -65,13 +74,19 @@ const DEFAULT_CONFIG: FinancialConfig = {
 };
 
 export default function App() {
-  const [user, setUser] = useState<UserAccount | null>(null);
+  const initialCachedUser = getAuthToken() ? getCachedUser() : null;
+  const initialTheme: ThemeId =
+    initialCachedUser && THEMES[initialCachedUser.preferredTheme as ThemeId]
+      ? (initialCachedUser.preferredTheme as ThemeId)
+      : 'classique';
+
+  const [user, setUser] = useState<UserAccount | null>(initialCachedUser);
   const [config, setConfig] = useState<FinancialConfig>(DEFAULT_CONFIG);
   const [operators, setOperators] = useState<OperatorConfig[]>([]);
   const [needsAdminBootstrap, setNeedsAdminBootstrap] = useState(false);
   const [envPasscodeConfigured, setEnvPasscodeConfigured] = useState(false);
 
-  const [themeId, setThemeId] = useState<ThemeId>('classique');
+  const [themeId, setThemeId] = useState<ThemeId>(initialTheme);
   const [screen, setScreen] = useState<GameScreen>('HOME');
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -183,6 +198,7 @@ export default function App() {
       setWalletSummary(sum);
       setFriends(fr.friends);
       setUser(meRes.user);
+      setCachedUser(meRes.user);
       setNotifications(notifRes.notifications);
       setUnreadCount(notifRes.unreadCount);
     } catch {
@@ -191,20 +207,43 @@ export default function App() {
   };
 
   useEffect(() => {
+    if (user) {
+      setCachedUser(user);
+    }
+  }, [user]);
+
+  useEffect(() => {
     void loadPublicConfig();
     const token = getAuthToken();
-    if (token) {
+    if (!token) return;
+
+    let cancelled = false;
+    let retryTimer: number | null = null;
+
+    const hydrateSession = (attempt = 0) => {
       apiRequest<{ user: UserAccount }>('/api/me')
         .then((res) => {
+          if (cancelled) return;
           setUser(res.user);
+          setCachedUser(res.user);
           const preferred = res.user.preferredTheme as ThemeId;
           setThemeId(THEMES[preferred] ? preferred : 'classique');
           void loadWalletAndSocial();
         })
         .catch(() => {
-          setAuthToken(null);
+          if (cancelled) return;
+          // Ne jamais déconnecter l'utilisateur automatiquement : conserver token & cache local et réessayer
+          if (attempt < 4) {
+            retryTimer = window.setTimeout(() => hydrateSession(attempt + 1), 1500);
+          }
         });
-    }
+    };
+
+    hydrateSession(0);
+    return () => {
+      cancelled = true;
+      if (retryTimer) window.clearTimeout(retryTimer);
+    };
   }, []);
 
   useEffect(() => {
@@ -288,6 +327,26 @@ export default function App() {
               new CustomEvent('indufuku:risk-alert', { detail: msg.payload })
             );
           }
+          if (msg.event === 'chat:message') {
+            window.dispatchEvent(
+              new CustomEvent('indufuku:chat-message', { detail: msg.payload })
+            );
+          }
+          if (msg.event === 'chat:deleted') {
+            window.dispatchEvent(
+              new CustomEvent('indufuku:chat-deleted', { detail: msg.payload })
+            );
+          }
+          if (msg.event === 'chat:presence') {
+            window.dispatchEvent(
+              new CustomEvent('indufuku:chat-presence', { detail: msg.payload })
+            );
+          }
+          if (msg.event === 'ad:updated') {
+            window.dispatchEvent(
+              new CustomEvent('indufuku:ads-updated', { detail: msg.payload })
+            );
+          }
         } catch {
           // ignore malformed frame
         }
@@ -335,7 +394,19 @@ export default function App() {
       void apiRequest<{ user: UserAccount }>('/api/me/profile', {
         method: 'PATCH',
         body: { preferredTheme: nextTheme },
-      }).then((res) => setUser(res.user));
+      }).then((res) => {
+        setUser(res.user);
+        setCachedUser(res.user);
+        if (auth.currentUser) {
+          void syncFirebaseUserProfile({
+            uid: auth.currentUser.uid,
+            username: res.user.username,
+            email: res.user.email,
+            phone: res.user.phone || '',
+            preferredTheme: nextTheme,
+          }).catch(() => {});
+        }
+      });
     }
   };
 
@@ -347,6 +418,7 @@ export default function App() {
 
   const handleAuthenticated = (loggedUser: UserAccount) => {
     setUser(loggedUser);
+    setCachedUser(loggedUser);
     const preferred = loggedUser.preferredTheme as ThemeId;
     setThemeId(THEMES[preferred] ? preferred : 'classique');
     setScreen('HOME');
@@ -355,7 +427,9 @@ export default function App() {
 
   const handleLogout = async () => {
     await apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    await firebaseSignOut().catch(() => {});
     setAuthToken(null);
+    setCachedUser(null);
     setUser(null);
     setScreen('HOME');
     setRoundRiddles([]);
@@ -651,7 +725,7 @@ export default function App() {
         onOpenAiAssistant={() => setAiDrawerOpen(true)}
       />
 
-      <main className="flex-1 px-3 sm:px-6 py-4 sm:py-7 pb-28 lg:pb-8">
+      <main className="flex-1 overflow-y-auto scroll-container px-3 sm:px-6 py-4 sm:py-7 pb-28 lg:pb-8">
         {globalError && (
           <div
             role="alert"
@@ -731,6 +805,33 @@ export default function App() {
               void loadWalletAndSocial();
             }}
             onOpenRecharge={() => setRechargeOpen(true)}
+          />
+        )}
+
+        {screen === 'ARCADE' && (
+          <ArcadeHub
+            user={user}
+            theme={theme}
+            onUserUpdated={(u) => {
+              setUser(u);
+              void loadWalletAndSocial();
+            }}
+            onOpenDeposit={() => setRechargeOpen(true)}
+          />
+        )}
+
+        {screen === 'COMMUNITY' && (
+          <CommunityHub
+            theme={theme}
+            user={user}
+            onUserUpdated={(u) => {
+              setUser(u);
+              void loadWalletAndSocial();
+            }}
+            onLoadSelectionsToSlip={(selections) => {
+              handleLoadSelections(selections);
+              setScreen('SPORTS');
+            }}
           />
         )}
 

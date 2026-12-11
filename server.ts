@@ -14,6 +14,7 @@ import { communityAndAdsRouter } from './server/routes/communityAndAds.ts';
 import { financeRouter } from './server/routes/finance.ts';
 import { footballAndAdminRouter } from './server/routes/footballAndAdmin.ts';
 import { gamesAndSocialRouter } from './server/routes/gamesAndSocial.ts';
+import { ensureCloudSqlRestored } from './server/services/accountRestore.ts';
 import { initWebSocketServer } from './server/ws.ts';
 
 async function startServer() {
@@ -39,6 +40,18 @@ async function startServer() {
     res.json({ ok: true, service: 'indufuku-v3' });
   });
 
+  app.use('/api', async (req, _res, next) => {
+    if (req.path === '/health') {
+      next();
+      return;
+    }
+    await Promise.race([
+      ensureCloudSqlRestored(),
+      new Promise((resolve) => setTimeout(resolve, 10000)),
+    ]);
+    next();
+  });
+
   app.use('/api', authAndProfileRouter);
   app.use('/api', financeRouter);
   app.use('/api', gamesAndSocialRouter);
@@ -49,15 +62,23 @@ async function startServer() {
   app.use('/api', aiRouter);
 
   const isProd = process.env.NODE_ENV === 'production';
+  let servedViaVite = false;
 
   if (!isProd) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
+    try {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+      servedViaVite = true;
+    } catch {
+      servedViaVite = false;
+    }
+  }
+
+  if (!servedViaVite) {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {

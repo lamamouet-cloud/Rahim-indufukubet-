@@ -41,10 +41,11 @@ export function seedRestoredAccountsAndMatches(): void {
       UPDATE users SET
         role = 'admin',
         admin_role = COALESCE(NULLIF(admin_role, ''), 'SUPER_ADMIN'),
-        password_hash = ?,
-        admin_pin_hash = ?,
+        password_hash = COALESCE(NULLIF(password_hash, ''), ?),
+        admin_pin_hash = COALESCE(NULLIF(admin_pin_hash, ''), ?),
         email_verified = 1,
         account_status = 'ACTIF',
+        profile_protected = 1,
         available_fcfa = MAX(available_fcfa, 75000)
       WHERE id = ?
     `).run(masterHash, masterHash, rahimExists.id);

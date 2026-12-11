@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 import type {
+  DataSourceLink,
   FootballMatch,
   FootballOddsSelection,
+  H2HMeetingRecord,
   MarketCategoryId,
   MatchApprovalStatus,
   MatchDecisionHistoryEntry,
@@ -9,11 +11,22 @@ import type {
   PlayerProfile,
   SportDivision,
   SuperAdminDashboardSummary,
+  TeamStatsSummary,
 } from '../../src/types/game.ts';
-import { db, runAtomic, writeAuditLog } from '../db.ts';
+import { db, listDatabaseBackups, runAtomic, writeAuditLog } from '../db.ts';
 import { pushRealtimeEvent } from '../ws.ts';
 import { invalidateMatchesCache } from './football.ts';
+import { createNotification } from './messaging.ts';
 import { getAiAgentConfig } from './sportsProvider.ts';
+
+function parseJsonSafe<T>(raw: unknown, fallback: T): T {
+  try {
+    if (!raw || typeof raw !== 'string') return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
 
 export function normalizeMatchKeyPart(value: string): string {
   return String(value || '')
@@ -55,7 +68,9 @@ export function evaluateProposalCoherenceAndReliability(params: {
   sourceProvider: string;
   homeLogoUrl?: string | null;
   awayLogoUrl?: string | null;
-  markets?: FootballOddsSelection[];
+  predictedOutcome?: string | null;
+  performanceAnalysis?: string | null;
+  dataSources?: DataSourceLink[];
 }): {
   warnings: string[];
   score: number;
@@ -78,13 +93,7 @@ export function evaluateProposalCoherenceAndReliability(params: {
     warnings.push('Date et heure de coup d’envoi invalides.');
     score -= 25;
   } else {
-    const ageHours = (Date.now() - kickoffDate.getTime()) / (1000 * 60 * 60);
-    if (ageHours > 72) {
-      warnings.push('Rencontre ancienne (> 72h) : vérification manuelle conseillée.');
-      score -= 10;
-    } else {
-      score += 10;
-    }
+    score += 10;
   }
 
   const providerLower = String(params.sourceProvider || '').toLowerCase();
@@ -92,11 +101,9 @@ export function evaluateProposalCoherenceAndReliability(params: {
     providerLower.includes('espn') ||
     providerLower.includes('api-football') ||
     providerLower.includes('football-data') ||
-    providerLower.includes('the odds')
+    providerLower.includes('gemini')
   ) {
     score += 15;
-  } else if (providerLower.includes('gemini')) {
-    score += 10;
   }
 
   if (params.homeLogoUrl && params.awayLogoUrl) {
@@ -108,19 +115,26 @@ export function evaluateProposalCoherenceAndReliability(params: {
     warnings.push('Compétition non normalisée.');
   }
 
-  const validMarkets = Array.isArray(params.markets)
-    ? params.markets.filter((m) => Number.isFinite(Number(m.odds)) && Number(m.odds) > 1.01)
-    : [];
-  if (validMarkets.length > 0) {
-    score += 10;
+  if (params.performanceAnalysis && params.predictedOutcome) {
+    score += 5;
   } else {
-    warnings.push('Aucune cote vérifiée jointe — cotation Admin requise avant publication.');
+    warnings.push('Analyse IA ou résultat prévisionnel à compléter avant publication.');
+  }
+
+  if (Array.isArray(params.dataSources) && params.dataSources.length > 0) {
+    score += 5;
   }
 
   const clamped = Math.max(0, Math.min(100, Math.round(score)));
   const label: 'HAUTE' | 'MOYENNE' | 'FAIBLE' =
     clamped >= 80 ? 'HAUTE' : clamped >= 55 ? 'MOYENNE' : 'FAIBLE';
   return { warnings, score: clamped, label };
+}
+
+function toNullableInt(v: unknown): number | null {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
 }
 
 function mapProposalRow(r: Record<string, unknown>): MatchProposalRecord {
@@ -143,14 +157,41 @@ function mapProposalRow(r: Record<string, unknown>): MatchProposalRecord {
     reliabilityScore: Number(r.reliability_score ?? 50),
     reliabilityLabel: (String(r.reliability_label || 'MOYENNE') as 'HAUTE' | 'MOYENNE' | 'FAIBLE'),
     rawOddsJson: String(r.raw_odds_json || '[]'),
-    markets: JSON.parse(String(r.markets_json || '[]')) as FootballOddsSelection[],
+    markets: parseJsonSafe<FootballOddsSelection[]>(r.markets_json, []),
     duplicateOfId: r.duplicate_of_id ? String(r.duplicate_of_id) : null,
-    coherenceWarnings: JSON.parse(String(r.coherence_warnings_json || '[]')) as string[],
+    coherenceWarnings: parseJsonSafe<string[]>(r.coherence_warnings_json, []),
     approvalStatus: String(r.approval_status || 'EN_ATTENTE') as MatchApprovalStatus,
     reviewedBy: r.reviewed_by ? String(r.reviewed_by) : null,
     reviewedAt: r.reviewed_at ? String(r.reviewed_at) : null,
     reviewNote: r.review_note ? String(r.review_note) : null,
     publishedMatchId: r.published_match_id ? String(r.published_match_id) : null,
+    submittedByUserId: r.submitted_by_user_id ? String(r.submitted_by_user_id) : null,
+    submittedByUsername: r.submitted_by_username ? String(r.submitted_by_username) : null,
+    // 10 modules de statistiques sportives
+    homeScore: toNullableInt(r.home_score),
+    awayScore: toNullableInt(r.away_score),
+    halfTimeHome: toNullableInt(r.half_time_home),
+    halfTimeAway: toNullableInt(r.half_time_away),
+    cornersHome: toNullableInt(r.corners_home),
+    cornersAway: toNullableInt(r.corners_away),
+    yellowCardsHome: toNullableInt(r.yellow_cards_home),
+    yellowCardsAway: toNullableInt(r.yellow_cards_away),
+    redCardsHome: toNullableInt(r.red_cards_home),
+    redCardsAway: toNullableInt(r.red_cards_away),
+    possessionHome: toNullableInt(r.possession_home),
+    possessionAway: toNullableInt(r.possession_away),
+    shotsOnTargetHome: toNullableInt(r.shots_on_target_home),
+    shotsOnTargetAway: toNullableInt(r.shots_on_target_away),
+    teamStats: parseJsonSafe<{ home: TeamStatsSummary; away: TeamStatsSummary } | null>(r.team_stats_json, null),
+    h2hHistory: parseJsonSafe<H2HMeetingRecord[]>(r.h2h_history_json, []),
+    // Analyse & Prédiction IA
+    performanceAnalysis: r.performance_analysis ? String(r.performance_analysis) : null,
+    predictedOutcome: r.predicted_outcome ? String(r.predicted_outcome) : null,
+    predictedScore: r.predicted_score ? String(r.predicted_score) : null,
+    confidenceLevel: r.confidence_level ? (String(r.confidence_level) as 'HAUTE' | 'MOYENNE' | 'FAIBLE') : null,
+    confidencePercent: toNullableInt(r.confidence_percent),
+    dataSources: parseJsonSafe<DataSourceLink[]>(r.data_sources_json, []),
+    lastRefreshedAt: r.last_refreshed_at ? String(r.last_refreshed_at) : null,
     createdAt: String(r.created_at),
     updatedAt: String(r.updated_at),
   };
@@ -167,25 +208,25 @@ export function recordMatchDecision(params: {
   note?: string | null;
   changes?: Record<string, unknown>;
 }): void {
-  const id = `MDH-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
-  db.prepare(
-    `INSERT INTO match_decision_history (
-      id, proposal_id, match_id, actor_user_id, actor_username,
-      action, previous_status, next_status, note, changes_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    id,
-    params.proposalId ?? null,
-    params.matchId ?? null,
-    params.actorUserId,
-    params.actorUsername,
-    params.action,
-    params.previousStatus ?? null,
-    params.nextStatus ?? null,
-    params.note ?? null,
-    JSON.stringify(params.changes ?? {}),
-    new Date().toISOString()
-  );
+  try {
+    db.prepare(
+      `INSERT INTO match_decision_history (id, proposal_id, match_id, actor_user_id, actor_username, action, previous_status, next_status, note, changes_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`
+    ).run(
+      `dec-${crypto.randomBytes(6).toString('hex')}`,
+      params.proposalId ?? null,
+      params.matchId ?? null,
+      params.actorUserId,
+      params.actorUsername,
+      params.action,
+      params.previousStatus ?? null,
+      params.nextStatus ?? null,
+      params.note ?? null,
+      JSON.stringify(params.changes ?? {})
+    );
+  } catch (err) {
+    console.error('Failed to record match decision history:', err);
+  }
 }
 
 export interface UpsertProposalInput {
@@ -209,6 +250,29 @@ export interface UpsertProposalInput {
   matchMode?: string;
   players?: string[];
   playerProfiles?: PlayerProfile[];
+  homeScore?: number | null;
+  awayScore?: number | null;
+  halfTimeHome?: number | null;
+  halfTimeAway?: number | null;
+  cornersHome?: number | null;
+  cornersAway?: number | null;
+  yellowCardsHome?: number | null;
+  yellowCardsAway?: number | null;
+  redCardsHome?: number | null;
+  redCardsAway?: number | null;
+  possessionHome?: number | null;
+  possessionAway?: number | null;
+  shotsOnTargetHome?: number | null;
+  shotsOnTargetAway?: number | null;
+  teamStats?: { home?: TeamStatsSummary; away?: TeamStatsSummary } | null;
+  h2hHistory?: H2HMeetingRecord[];
+  performanceAnalysis?: string | null;
+  predictedOutcome?: string | null;
+  predictedScore?: string | null;
+  confidenceLevel?: 'HAUTE' | 'MOYENNE' | 'FAIBLE' | null;
+  confidencePercent?: number | null;
+  dataSources?: DataSourceLink[];
+  lastRefreshedAt?: string | null;
 }
 
 export function upsertMatchProposal(input: UpsertProposalInput): {
@@ -275,10 +339,16 @@ export function upsertMatchProposal(input: UpsertProposalInput): {
     sourceProvider: input.sourceProvider,
     homeLogoUrl: input.homeLogoUrl,
     awayLogoUrl: input.awayLogoUrl,
-    markets: input.markets,
+    predictedOutcome: input.predictedOutcome,
+    performanceAnalysis: input.performanceAnalysis,
+    dataSources: input.dataSources,
   });
 
   const cleanMarkets = Array.isArray(input.markets) ? input.markets : [];
+  const dataSourcesJson = JSON.stringify(Array.isArray(input.dataSources) ? input.dataSources : []);
+  const teamStatsJson = input.teamStats ? JSON.stringify(input.teamStats) : '{}';
+  const h2hJson = JSON.stringify(Array.isArray(input.h2hHistory) ? input.h2hHistory : []);
+  const refreshedAt = input.lastRefreshedAt ?? nowIso;
 
   if (existingProposal) {
     const existingStatus = String(existingProposal.approval_status);
@@ -290,8 +360,7 @@ export function upsertMatchProposal(input: UpsertProposalInput): {
       };
     }
 
-    // Mettre à jour une proposition toujours EN_ATTENTE sans créer de doublon
-    const existingMarkets = JSON.parse(String(existingProposal.markets_json || '[]')) as FootballOddsSelection[];
+    const existingMarkets = parseJsonSafe<FootballOddsSelection[]>(existingProposal.markets_json, []);
     const mergedMarkets = existingMarkets.length > 0 ? existingMarkets : cleanMarkets;
 
     db.prepare(
@@ -305,6 +374,29 @@ export function upsertMatchProposal(input: UpsertProposalInput): {
         reliability_score = ?,
         reliability_label = ?,
         coherence_warnings_json = ?,
+        home_score = COALESCE(?, home_score),
+        away_score = COALESCE(?, away_score),
+        half_time_home = COALESCE(?, half_time_home),
+        half_time_away = COALESCE(?, half_time_away),
+        corners_home = COALESCE(?, corners_home),
+        corners_away = COALESCE(?, corners_away),
+        yellow_cards_home = COALESCE(?, yellow_cards_home),
+        yellow_cards_away = COALESCE(?, yellow_cards_away),
+        red_cards_home = COALESCE(?, red_cards_home),
+        red_cards_away = COALESCE(?, red_cards_away),
+        possession_home = COALESCE(?, possession_home),
+        possession_away = COALESCE(?, possession_away),
+        shots_on_target_home = COALESCE(?, shots_on_target_home),
+        shots_on_target_away = COALESCE(?, shots_on_target_away),
+        team_stats_json = CASE WHEN ? != '{}' THEN ? ELSE team_stats_json END,
+        h2h_history_json = CASE WHEN ? != '[]' THEN ? ELSE h2h_history_json END,
+        performance_analysis = COALESCE(?, performance_analysis),
+        predicted_outcome = COALESCE(?, predicted_outcome),
+        predicted_score = COALESCE(?, predicted_score),
+        confidence_level = COALESCE(?, confidence_level),
+        confidence_percent = COALESCE(?, confidence_percent),
+        data_sources_json = CASE WHEN ? != '[]' THEN ? ELSE data_sources_json END,
+        last_refreshed_at = ?,
         updated_at = ?
        WHERE id = ?`
     ).run(
@@ -319,6 +411,32 @@ export function upsertMatchProposal(input: UpsertProposalInput): {
       evalRes.score,
       evalRes.label,
       JSON.stringify(evalRes.warnings),
+      toNullableInt(input.homeScore),
+      toNullableInt(input.awayScore),
+      toNullableInt(input.halfTimeHome),
+      toNullableInt(input.halfTimeAway),
+      toNullableInt(input.cornersHome),
+      toNullableInt(input.cornersAway),
+      toNullableInt(input.yellowCardsHome),
+      toNullableInt(input.yellowCardsAway),
+      toNullableInt(input.redCardsHome),
+      toNullableInt(input.redCardsAway),
+      toNullableInt(input.possessionHome),
+      toNullableInt(input.possessionAway),
+      toNullableInt(input.shotsOnTargetHome),
+      toNullableInt(input.shotsOnTargetAway),
+      teamStatsJson,
+      teamStatsJson,
+      h2hJson,
+      h2hJson,
+      input.performanceAnalysis ?? null,
+      input.predictedOutcome ?? null,
+      input.predictedScore ?? null,
+      input.confidenceLevel ?? null,
+      toNullableInt(input.confidencePercent),
+      dataSourcesJson,
+      dataSourcesJson,
+      refreshedAt,
       nowIso,
       String(existingProposal.id)
     );
@@ -332,7 +450,7 @@ export function upsertMatchProposal(input: UpsertProposalInput): {
 
   // Vérifier si un match publié a la même empreinte équipes+jour
   const dayPrefix = String(input.kickoffAt || '').slice(0, 10);
-  let duplicateOfId: string | null = null;
+  const duplicateOfId: string | null = null;
   if (dayPrefix) {
     const sameDayMatches = db
       .prepare('SELECT id, home_team, away_team FROM football_matches WHERE substr(kickoff_at, 1, 10) = ?')
@@ -363,8 +481,15 @@ export function upsertMatchProposal(input: UpsertProposalInput): {
       home_team, away_team, home_logo_url, away_logo_url, kickoff_at, match_status,
       source_provider, source_url, reliability_score, reliability_label,
       raw_odds_json, markets_json, duplicate_of_id, coherence_warnings_json,
+      home_score, away_score, half_time_home, half_time_away,
+      corners_home, corners_away, yellow_cards_home, yellow_cards_away,
+      red_cards_home, red_cards_away, possession_home, possession_away,
+      shots_on_target_home, shots_on_target_away,
+      team_stats_json, h2h_history_json,
+      performance_analysis, predicted_outcome, predicted_score,
+      confidence_level, confidence_percent, data_sources_json, last_refreshed_at,
       approval_status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'EN_ATTENTE', ?, ?)`
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'EN_ATTENTE', ?, ?)`
   ).run(
     proposalId,
     fingerprint,
@@ -387,6 +512,29 @@ export function upsertMatchProposal(input: UpsertProposalInput): {
     JSON.stringify(normalizedMarkets),
     duplicateOfId,
     JSON.stringify(evalRes.warnings),
+    toNullableInt(input.homeScore),
+    toNullableInt(input.awayScore),
+    toNullableInt(input.halfTimeHome),
+    toNullableInt(input.halfTimeAway),
+    toNullableInt(input.cornersHome),
+    toNullableInt(input.cornersAway),
+    toNullableInt(input.yellowCardsHome),
+    toNullableInt(input.yellowCardsAway),
+    toNullableInt(input.redCardsHome),
+    toNullableInt(input.redCardsAway),
+    toNullableInt(input.possessionHome),
+    toNullableInt(input.possessionAway),
+    toNullableInt(input.shotsOnTargetHome),
+    toNullableInt(input.shotsOnTargetAway),
+    teamStatsJson,
+    h2hJson,
+    input.performanceAnalysis ?? null,
+    input.predictedOutcome ?? null,
+    input.predictedScore ?? null,
+    input.confidenceLevel ?? null,
+    toNullableInt(input.confidencePercent),
+    dataSourcesJson,
+    refreshedAt,
     nowIso,
     nowIso
   );
@@ -464,6 +612,29 @@ export function updateMatchProposal(
     awayLogoUrl?: string | null;
     markets?: FootballOddsSelection[];
     reviewNote?: string | null;
+    homeScore?: number | null;
+    awayScore?: number | null;
+    halfTimeHome?: number | null;
+    halfTimeAway?: number | null;
+    cornersHome?: number | null;
+    cornersAway?: number | null;
+    yellowCardsHome?: number | null;
+    yellowCardsAway?: number | null;
+    redCardsHome?: number | null;
+    redCardsAway?: number | null;
+    possessionHome?: number | null;
+    possessionAway?: number | null;
+    shotsOnTargetHome?: number | null;
+    shotsOnTargetAway?: number | null;
+    teamStats?: { home?: TeamStatsSummary; away?: TeamStatsSummary } | null;
+    h2hHistory?: H2HMeetingRecord[];
+    performanceAnalysis?: string | null;
+    predictedOutcome?: string | null;
+    predictedScore?: string | null;
+    confidenceLevel?: 'HAUTE' | 'MOYENNE' | 'FAIBLE' | null;
+    confidencePercent?: number | null;
+    dataSources?: DataSourceLink[];
+    lastRefreshedAt?: string | null;
   },
   actor: { id: string; username: string }
 ): MatchProposalRecord {
@@ -491,6 +662,30 @@ export function updateMatchProposal(
     patch.awayLogoUrl !== undefined ? patch.awayLogoUrl : existing.awayLogoUrl;
   const nextMarkets = Array.isArray(patch.markets) ? patch.markets : existing.markets;
 
+  const nextHomeScore = patch.homeScore !== undefined ? toNullableInt(patch.homeScore) : (existing.homeScore ?? null);
+  const nextAwayScore = patch.awayScore !== undefined ? toNullableInt(patch.awayScore) : (existing.awayScore ?? null);
+  const nextHtHome = patch.halfTimeHome !== undefined ? toNullableInt(patch.halfTimeHome) : (existing.halfTimeHome ?? null);
+  const nextHtAway = patch.halfTimeAway !== undefined ? toNullableInt(patch.halfTimeAway) : (existing.halfTimeAway ?? null);
+  const nextCornersHome = patch.cornersHome !== undefined ? toNullableInt(patch.cornersHome) : (existing.cornersHome ?? null);
+  const nextCornersAway = patch.cornersAway !== undefined ? toNullableInt(patch.cornersAway) : (existing.cornersAway ?? null);
+  const nextYellowHome = patch.yellowCardsHome !== undefined ? toNullableInt(patch.yellowCardsHome) : (existing.yellowCardsHome ?? null);
+  const nextYellowAway = patch.yellowCardsAway !== undefined ? toNullableInt(patch.yellowCardsAway) : (existing.yellowCardsAway ?? null);
+  const nextRedHome = patch.redCardsHome !== undefined ? toNullableInt(patch.redCardsHome) : (existing.redCardsHome ?? null);
+  const nextRedAway = patch.redCardsAway !== undefined ? toNullableInt(patch.redCardsAway) : (existing.redCardsAway ?? null);
+  const nextPossHome = patch.possessionHome !== undefined ? toNullableInt(patch.possessionHome) : (existing.possessionHome ?? null);
+  const nextPossAway = patch.possessionAway !== undefined ? toNullableInt(patch.possessionAway) : (existing.possessionAway ?? null);
+  const nextShotsHome = patch.shotsOnTargetHome !== undefined ? toNullableInt(patch.shotsOnTargetHome) : (existing.shotsOnTargetHome ?? null);
+  const nextShotsAway = patch.shotsOnTargetAway !== undefined ? toNullableInt(patch.shotsOnTargetAway) : (existing.shotsOnTargetAway ?? null);
+  const nextTeamStats = patch.teamStats !== undefined ? patch.teamStats : (existing.teamStats ?? null);
+  const nextH2h = Array.isArray(patch.h2hHistory) ? patch.h2hHistory : (existing.h2hHistory ?? []);
+  const nextAnalysis = patch.performanceAnalysis !== undefined ? patch.performanceAnalysis : (existing.performanceAnalysis ?? null);
+  const nextPredictedOutcome = patch.predictedOutcome !== undefined ? patch.predictedOutcome : (existing.predictedOutcome ?? null);
+  const nextPredictedScore = patch.predictedScore !== undefined ? patch.predictedScore : (existing.predictedScore ?? null);
+  const nextConfidenceLevel = patch.confidenceLevel !== undefined ? patch.confidenceLevel : (existing.confidenceLevel ?? null);
+  const nextConfidencePercent = patch.confidencePercent !== undefined ? toNullableInt(patch.confidencePercent) : (existing.confidencePercent ?? null);
+  const nextSources = Array.isArray(patch.dataSources) ? patch.dataSources : (existing.dataSources ?? []);
+  const nextRefreshedAt = patch.lastRefreshedAt ?? new Date().toISOString();
+
   const fingerprint = buildMatchFingerprint({
     sportType: nextSport,
     homeTeam: nextHome,
@@ -506,7 +701,9 @@ export function updateMatchProposal(
     sourceProvider: existing.sourceProvider,
     homeLogoUrl: nextHomeLogo,
     awayLogoUrl: nextAwayLogo,
-    markets: nextMarkets,
+    predictedOutcome: nextPredictedOutcome,
+    performanceAnalysis: nextAnalysis,
+    dataSources: nextSources,
   });
 
   const nowIso = new Date().toISOString();
@@ -529,6 +726,29 @@ export function updateMatchProposal(
       reliability_label = ?,
       coherence_warnings_json = ?,
       review_note = COALESCE(?, review_note),
+      home_score = ?,
+      away_score = ?,
+      half_time_home = ?,
+      half_time_away = ?,
+      corners_home = ?,
+      corners_away = ?,
+      yellow_cards_home = ?,
+      yellow_cards_away = ?,
+      red_cards_home = ?,
+      red_cards_away = ?,
+      possession_home = ?,
+      possession_away = ?,
+      shots_on_target_home = ?,
+      shots_on_target_away = ?,
+      team_stats_json = ?,
+      h2h_history_json = ?,
+      performance_analysis = ?,
+      predicted_outcome = ?,
+      predicted_score = ?,
+      confidence_level = ?,
+      confidence_percent = ?,
+      data_sources_json = ?,
+      last_refreshed_at = ?,
       updated_at = ?
      WHERE id = ?`
   ).run(
@@ -548,6 +768,29 @@ export function updateMatchProposal(
     evalRes.label,
     JSON.stringify(evalRes.warnings),
     patch.reviewNote ?? null,
+    nextHomeScore,
+    nextAwayScore,
+    nextHtHome,
+    nextHtAway,
+    nextCornersHome,
+    nextCornersAway,
+    nextYellowHome,
+    nextYellowAway,
+    nextRedHome,
+    nextRedAway,
+    nextPossHome,
+    nextPossAway,
+    nextShotsHome,
+    nextShotsAway,
+    JSON.stringify(nextTeamStats ?? {}),
+    JSON.stringify(nextH2h),
+    nextAnalysis,
+    nextPredictedOutcome,
+    nextPredictedScore,
+    nextConfidenceLevel,
+    nextConfidencePercent,
+    JSON.stringify(nextSources),
+    nextRefreshedAt,
     nowIso,
     id
   );
@@ -560,12 +803,13 @@ export function updateMatchProposal(
     action: 'PROPOSAL_EDITED',
     previousStatus: existing.approvalStatus,
     nextStatus: existing.approvalStatus,
-    note: patch.reviewNote ?? 'Modification des données avant publication',
+    note: patch.reviewNote ?? 'Modification des informations avant publication',
     changes: {
       homeTeam: nextHome,
       awayTeam: nextAway,
       kickoffAt: nextKickoff,
-      marketsCount: nextMarkets.length,
+      predictedOutcome: nextPredictedOutcome,
+      predictedScore: nextPredictedScore,
     },
   });
 
@@ -601,7 +845,7 @@ export function approveMatchProposal(
       : `PUB-${existing.id}`);
 
   const isVirtual = existing.sportType === 'FIFA' || existing.sportType === 'ESPORTS' ? 1 : 0;
-  const resolvedMatchStatus = ['SCHEDULED', 'OPEN', 'LIVE', 'RUNNING'].includes(
+  const resolvedMatchStatus = ['SCHEDULED', 'OPEN', 'LIVE', 'RUNNING', 'FINISHED'].includes(
     existing.matchStatus
   )
     ? existing.matchStatus
@@ -628,9 +872,25 @@ export function approveMatchProposal(
   const marketReasons: Partial<Record<MarketCategoryId, string>> = {};
   for (const cat of cats) {
     if (!present.has(cat)) {
-      marketReasons[cat] = 'Cotes non publiées pour ce marché.';
+      marketReasons[cat] = 'Analyse statistique gratuite disponible dans la fiche du match.';
     }
   }
+
+  const totalCorners =
+    existing.cornersHome !== null && existing.cornersHome !== undefined &&
+    existing.cornersAway !== null && existing.cornersAway !== undefined
+      ? existing.cornersHome + existing.cornersAway
+      : null;
+  const totalYellow =
+    existing.yellowCardsHome !== null && existing.yellowCardsHome !== undefined &&
+    existing.yellowCardsAway !== null && existing.yellowCardsAway !== undefined
+      ? existing.yellowCardsHome + existing.yellowCardsAway
+      : null;
+  const totalRed =
+    existing.redCardsHome !== null && existing.redCardsHome !== undefined &&
+    existing.redCardsAway !== null && existing.redCardsAway !== undefined
+      ? existing.redCardsHome + existing.redCardsAway
+      : null;
 
   runAtomic(() => {
     db.prepare(
@@ -648,10 +908,18 @@ export function approveMatchProposal(
       `INSERT INTO football_matches (
         id, external_id, competition_id, competition_name, sport_type, edition, match_mode,
         home_team, away_team, home_logo_url, away_logo_url, kickoff_at, status,
-        is_virtual, is_live, result_type, markets_json, market_reasons_json,
+        is_virtual, is_live, result_type,
+        home_score, away_score, half_time_home, half_time_away,
+        home_corners, away_corners, total_corners,
+        yellow_cards, red_cards, yellow_cards_home, yellow_cards_away, red_cards_home, red_cards_away,
+        possession_home, possession_away, shots_on_target_home, shots_on_target_away,
+        team_stats_json, h2h_history_json,
+        performance_analysis, predicted_outcome, predicted_score,
+        confidence_level, confidence_percent, data_sources_json, last_refreshed_at,
+        markets_json, market_reasons_json,
         odds_updated_at, odds_provider, data_freshness_at, source_provider,
         control_mode, market_locked, approval_status, source_proposal_id, reliability_score
-      ) VALUES (?, ?, ?, ?, ?, 'Officiel', '11v11', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'AUTO', 0, 'APPROUVE', ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, 'Officiel', '11v11', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'AUTO', 0, 'APPROUVE', ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         competition_id = excluded.competition_id,
         competition_name = excluded.competition_name,
@@ -662,7 +930,32 @@ export function approveMatchProposal(
         away_logo_url = COALESCE(excluded.away_logo_url, football_matches.away_logo_url),
         kickoff_at = excluded.kickoff_at,
         status = excluded.status,
-        markets_json = CASE WHEN excluded.markets_json != '[]' THEN excluded.markets_json ELSE football_matches.markets_json END,
+        home_score = COALESCE(excluded.home_score, football_matches.home_score),
+        away_score = COALESCE(excluded.away_score, football_matches.away_score),
+        half_time_home = COALESCE(excluded.half_time_home, football_matches.half_time_home),
+        half_time_away = COALESCE(excluded.half_time_away, football_matches.half_time_away),
+        home_corners = COALESCE(excluded.home_corners, football_matches.home_corners),
+        away_corners = COALESCE(excluded.away_corners, football_matches.away_corners),
+        total_corners = COALESCE(excluded.total_corners, football_matches.total_corners),
+        yellow_cards = COALESCE(excluded.yellow_cards, football_matches.yellow_cards),
+        red_cards = COALESCE(excluded.red_cards, football_matches.red_cards),
+        yellow_cards_home = COALESCE(excluded.yellow_cards_home, football_matches.yellow_cards_home),
+        yellow_cards_away = COALESCE(excluded.yellow_cards_away, football_matches.yellow_cards_away),
+        red_cards_home = COALESCE(excluded.red_cards_home, football_matches.red_cards_home),
+        red_cards_away = COALESCE(excluded.red_cards_away, football_matches.red_cards_away),
+        possession_home = COALESCE(excluded.possession_home, football_matches.possession_home),
+        possession_away = COALESCE(excluded.possession_away, football_matches.possession_away),
+        shots_on_target_home = COALESCE(excluded.shots_on_target_home, football_matches.shots_on_target_home),
+        shots_on_target_away = COALESCE(excluded.shots_on_target_away, football_matches.shots_on_target_away),
+        team_stats_json = CASE WHEN excluded.team_stats_json != '{}' THEN excluded.team_stats_json ELSE football_matches.team_stats_json END,
+        h2h_history_json = CASE WHEN excluded.h2h_history_json != '[]' THEN excluded.h2h_history_json ELSE football_matches.h2h_history_json END,
+        performance_analysis = COALESCE(excluded.performance_analysis, football_matches.performance_analysis),
+        predicted_outcome = COALESCE(excluded.predicted_outcome, football_matches.predicted_outcome),
+        predicted_score = COALESCE(excluded.predicted_score, football_matches.predicted_score),
+        confidence_level = COALESCE(excluded.confidence_level, football_matches.confidence_level),
+        confidence_percent = COALESCE(excluded.confidence_percent, football_matches.confidence_percent),
+        data_sources_json = CASE WHEN excluded.data_sources_json != '[]' THEN excluded.data_sources_json ELSE football_matches.data_sources_json END,
+        last_refreshed_at = COALESCE(excluded.last_refreshed_at, football_matches.last_refreshed_at),
         market_locked = 0,
         lock_reason = NULL,
         approval_status = 'APPROUVE',
@@ -683,12 +976,36 @@ export function approveMatchProposal(
       isVirtual,
       resolvedMatchStatus === 'LIVE' ? 1 : 0,
       isVirtual ? 'VIRTUAL' : 'OFFICIAL',
+      existing.homeScore ?? null,
+      existing.awayScore ?? null,
+      existing.halfTimeHome ?? null,
+      existing.halfTimeAway ?? null,
+      existing.cornersHome ?? null,
+      existing.cornersAway ?? null,
+      totalCorners,
+      totalYellow,
+      totalRed,
+      existing.yellowCardsHome ?? null,
+      existing.yellowCardsAway ?? null,
+      existing.redCardsHome ?? null,
+      existing.redCardsAway ?? null,
+      existing.possessionHome ?? null,
+      existing.possessionAway ?? null,
+      existing.shotsOnTargetHome ?? null,
+      existing.shotsOnTargetAway ?? null,
+      JSON.stringify(existing.teamStats ?? {}),
+      JSON.stringify(existing.h2hHistory ?? []),
+      existing.performanceAnalysis ?? null,
+      existing.predictedOutcome ?? null,
+      existing.predictedScore ?? null,
+      existing.confidenceLevel ?? null,
+      existing.confidencePercent ?? null,
+      JSON.stringify(existing.dataSources ?? []),
+      existing.lastRefreshedAt ?? nowIso,
       JSON.stringify(normalizedMarkets),
       JSON.stringify(marketReasons),
-      normalizedMarkets.length > 0 ? nowIso : null,
-      normalizedMarkets.length > 0
-        ? `Validé Admin · ${existing.sourceProvider}`
-        : existing.sourceProvider,
+      nowIso,
+      `Validé Admin · ${existing.sourceProvider}`,
       nowIso,
       existing.sourceProvider,
       existing.id,
@@ -714,7 +1031,7 @@ export function approveMatchProposal(
       action: 'APPROVED_AND_PUBLISHED',
       previousStatus: existing.approvalStatus,
       nextStatus: 'APPROUVE',
-      note: note ?? 'Match validé et publié sur la plateforme publique',
+      note: note ?? 'Proposition approuvée et publiée sur la plateforme publique',
     });
 
     writeAuditLog({
@@ -724,6 +1041,35 @@ export function approveMatchProposal(
       targetId: id,
       details: { matchId, matchLabel: `${existing.homeTeam} vs ${existing.awayTeam}` },
     });
+
+    // Notification de validation (auteur de la proposition ou administrateurs)
+    if (existing.submittedByUserId) {
+      createNotification({
+        userId: existing.submittedByUserId,
+        type: 'PROPOSAL_APPROVED',
+        title: `Proposition approuvée : ${existing.homeTeam} vs ${existing.awayTeam}`,
+        message: `Votre proposition (${existing.competitionName}) a été validée par @${actor.username} et publiée.${note ? ` Note : ${note}` : ''}`,
+        metadata: { proposalId: id, matchId },
+      });
+      pushRealtimeEvent(existing.submittedByUserId, 'notification:new', {
+        type: 'PROPOSAL_APPROVED',
+        proposalId: id,
+        matchId,
+      });
+    } else {
+      const admins = db
+        .prepare("SELECT id FROM users WHERE role IN ('admin', 'developer')")
+        .all() as Array<{ id: string }>;
+      for (const adm of admins) {
+        createNotification({
+          userId: adm.id,
+          type: 'PROPOSAL_APPROVED',
+          title: `Analyse IA publiée : ${existing.homeTeam} vs ${existing.awayTeam}`,
+          message: `Approuvée et publiée par @${actor.username} (${existing.competitionName}).`,
+          metadata: { proposalId: id, matchId },
+        });
+      }
+    }
   });
 
   invalidateMatchesCache(matchId);
@@ -786,6 +1132,33 @@ export function rejectMatchProposal(
       targetId: id,
       details: { reason },
     });
+
+    if (existing.submittedByUserId) {
+      createNotification({
+        userId: existing.submittedByUserId,
+        type: 'PROPOSAL_REJECTED',
+        title: `Proposition refusée : ${existing.homeTeam} vs ${existing.awayTeam}`,
+        message: `Refusée par @${actor.username}. Motif : ${reason}`,
+        metadata: { proposalId: id },
+      });
+      pushRealtimeEvent(existing.submittedByUserId, 'notification:new', {
+        type: 'PROPOSAL_REJECTED',
+        proposalId: id,
+      });
+    } else {
+      const admins = db
+        .prepare("SELECT id FROM users WHERE role IN ('admin', 'developer')")
+        .all() as Array<{ id: string }>;
+      for (const adm of admins) {
+        createNotification({
+          userId: adm.id,
+          type: 'PROPOSAL_REJECTED',
+          title: `Proposition IA refusée : ${existing.homeTeam} vs ${existing.awayTeam}`,
+          message: `Refusée par @${actor.username} — ${reason}`,
+          metadata: { proposalId: id },
+        });
+      }
+    }
   });
 
   invalidateMatchesCache();
@@ -985,11 +1358,11 @@ export function deleteMatchProposal(
   }
   if (prop.publishedMatchId) {
     const bound = db
-      .prepare("SELECT COUNT(*) AS cnt FROM sports_tickets WHERE selections_json LIKE '%' || ? || '%'")
+      .prepare('SELECT COUNT(*) AS cnt FROM user_match_predictions WHERE match_id = ?')
       .get(prop.publishedMatchId) as { cnt: number };
     if (bound.cnt > 0) {
       throw new Error(
-        `Suppression impossible : ${bound.cnt} ticket(s) sont liés à ce match publié. Utilisez « Suspendre ».`
+        `Suppression impossible : ${bound.cnt} pronostic(s) sont liés à ce match publié. Utilisez « Suspendre ».`
       );
     }
   }
@@ -1046,29 +1419,6 @@ export function updatePublishedMatchMarketControls(
     ? payload.disabledMarkets.filter((c) => validCategories.has(c))
     : undefined;
 
-  const cleanMaxStake =
-    payload.maxStakeFcfa === undefined
-      ? undefined
-      : payload.maxStakeFcfa === null || Number(payload.maxStakeFcfa) <= 0
-        ? null
-        : Math.floor(Number(payload.maxStakeFcfa));
-
-  const cleanMarkets = Array.isArray(payload.markets)
-    ? payload.markets
-        .filter((m) => m && m.marketName && m.selectionLabel && Number(m.odds) > 1.001)
-        .map((m) => ({
-          matchId,
-          matchLabel: `${existing.home_team} vs ${existing.away_team}`,
-          competitionName: existing.competition_name,
-          kickoffAt: existing.kickoff_at,
-          category: validCategories.has(m.category) ? m.category : 'MATCH_RESULT',
-          marketName: String(m.marketName).trim(),
-          selectionLabel: String(m.selectionLabel).trim(),
-          odds: Math.round(Number(m.odds) * 1000) / 1000,
-          updatedAt: nowIso,
-        }))
-    : undefined;
-
   runAtomic(() => {
     if (cleanDisabled !== undefined) {
       db.prepare('UPDATE football_matches SET disabled_markets_json = ? WHERE id = ?').run(
@@ -1076,50 +1426,15 @@ export function updatePublishedMatchMarketControls(
         matchId
       );
     }
-    if (cleanMaxStake !== undefined) {
-      db.prepare('UPDATE football_matches SET max_stake_fcfa = ? WHERE id = ?').run(
-        cleanMaxStake,
-        matchId
-      );
-    }
-    if (cleanMarkets !== undefined) {
-      db.prepare(
-        `UPDATE football_matches SET
-          markets_json = ?,
-          odds_updated_at = ?,
-          odds_provider = COALESCE(?, odds_provider),
-          control_mode = 'MANUAL'
-         WHERE id = ?`
-      ).run(
-        JSON.stringify(cleanMarkets),
-        nowIso,
-        payload.oddsProvider ?? 'Administration INDUFUKU (Manuelle)',
-        matchId
-      );
-    }
-
     recordMatchDecision({
       matchId,
       actorUserId: actor.id,
       actorUsername: actor.username,
-      action: 'MARKET_CONTROLS_UPDATED',
-      note: 'Paramètres de cotes, marchés ou plafond de mise mis à jour',
+      action: 'MATCH_MODULES_UPDATED',
+      note: 'Paramètres des modules d’analyse mis à jour',
       changes: {
         disabledMarkets: cleanDisabled,
-        maxStakeFcfa: cleanMaxStake,
-        marketsCount: cleanMarkets?.length,
-      },
-    });
-
-    writeAuditLog({
-      actorUserId: actor.id,
-      action: 'MATCH_MARKET_CONTROLS_UPDATED',
-      targetType: 'football_match',
-      targetId: matchId,
-      details: {
-        disabledMarkets: cleanDisabled,
-        maxStakeFcfa: cleanMaxStake,
-        marketsCount: cleanMarkets?.length,
+        updatedAt: nowIso,
       },
     });
   });
@@ -1167,6 +1482,27 @@ export function purgeAllMatchesAdmin(
   return { deletedMatches, deletedProposals };
 }
 
+export function listMatchDecisionHistory(limit = 80): MatchDecisionHistoryEntry[] {
+  const safeLimit = Math.max(1, Math.min(300, limit));
+  const decisionRows = db
+    .prepare('SELECT * FROM match_decision_history ORDER BY created_at DESC LIMIT ?')
+    .all(safeLimit) as Record<string, unknown>[];
+
+  return decisionRows.map((d) => ({
+    id: String(d.id),
+    proposalId: d.proposal_id ? String(d.proposal_id) : null,
+    matchId: d.match_id ? String(d.match_id) : null,
+    actorUserId: String(d.actor_user_id),
+    actorUsername: String(d.actor_username),
+    action: String(d.action),
+    previousStatus: d.previous_status ? String(d.previous_status) : null,
+    nextStatus: d.next_status ? String(d.next_status) : null,
+    note: d.note ? String(d.note) : null,
+    changesJson: String(d.changes_json || '{}'),
+    createdAt: String(d.created_at),
+  }));
+}
+
 export function getSuperAdminDashboardSummary(): SuperAdminDashboardSummary {
   const aiCfg = getAiAgentConfig();
 
@@ -1188,6 +1524,23 @@ export function getSuperAdminDashboardSummary(): SuperAdminDashboardSummary {
     )
     .get() as { cnt: number };
 
+  const decWindowRow = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM football_matches
+       WHERE COALESCE(approval_status, 'APPROUVE') = 'APPROUVE'
+         AND substr(kickoff_at, 1, 10) >= '2026-12-11'
+         AND substr(kickoff_at, 1, 10) <= '2026-12-31'`
+    )
+    .get() as { cnt: number };
+
+  const predictionsRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM user_match_predictions')
+    .get() as { cnt: number };
+
+  const referralsRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM referrals')
+    .get() as { cnt: number };
+
   const compRow = db
     .prepare(`SELECT COUNT(*) AS cnt FROM football_competitions WHERE enabled = 1`)
     .get() as { cnt: number };
@@ -1200,7 +1553,6 @@ export function getSuperAdminDashboardSummary(): SuperAdminDashboardSummary {
     .prepare(`SELECT COUNT(*) AS cnt FROM risk_alerts WHERE resolved = 0`)
     .get() as { cnt: number };
 
-  // 7 derniers jours pour le graphique d'activité
   const proposalsByDay: Array<{ day: string; detected: number; approved: number; refused: number }> = [];
   for (let offset = 6; offset >= 0; offset--) {
     const d = new Date(Date.now() - offset * 86400 * 1000);
@@ -1240,38 +1592,9 @@ export function getSuperAdminDashboardSummary(): SuperAdminDashboardSummary {
     { status: 'SUSPENDU', count: Number(proposalCounts?.suspendedProposals ?? 0) },
   ];
 
-  const decisionRows = db
-    .prepare('SELECT * FROM match_decision_history ORDER BY created_at DESC LIMIT 40')
-    .all() as Record<string, unknown>[];
-
-  const decisionHistory: MatchDecisionHistoryEntry[] = decisionRows.map((d) => ({
-    id: String(d.id),
-    proposalId: d.proposal_id ? String(d.proposal_id) : null,
-    matchId: d.match_id ? String(d.match_id) : null,
-    actorUserId: String(d.actor_user_id),
-    actorUsername: String(d.actor_username),
-    action: String(d.action),
-    previousStatus: d.previous_status ? String(d.previous_status) : null,
-    nextStatus: d.next_status ? String(d.next_status) : null,
-    note: d.note ? String(d.note) : null,
-    changesJson: String(d.changes_json || '{}'),
-    createdAt: String(d.created_at),
-  }));
+  const decisionHistory = listMatchDecisionHistory(60);
 
   const recentAlerts: SuperAdminDashboardSummary['recentAlerts'] = [];
-  const riskRows = db
-    .prepare('SELECT id, username, severity, reason, created_at FROM risk_alerts WHERE resolved = 0 ORDER BY created_at DESC LIMIT 5')
-    .all() as Array<{ id: string; username: string; severity: string; reason: string; created_at: string }>;
-  for (const r of riskRows) {
-    recentAlerts.push({
-      id: r.id,
-      severity: r.severity === 'HIGH' ? 'CRITICAL' : 'WARNING',
-      title: `Alerte risque · @${r.username}`,
-      detail: r.reason,
-      createdAt: r.created_at,
-    });
-  }
-
   const runErrRows = db
     .prepare("SELECT id, summary, status, started_at FROM ai_agent_runs WHERE status IN ('ERROR', 'PARTIAL') ORDER BY started_at DESC LIMIT 4")
     .all() as Array<{ id: string; summary: string; status: string; started_at: string }>;
@@ -1297,6 +1620,10 @@ export function getSuperAdminDashboardSummary(): SuperAdminDashboardSummary {
       lastSyncAt: latestRun?.finished_at ?? latestRun?.started_at ?? null,
       searchEngineActive: aiCfg.enabled,
       activeAlertsCount: Number(riskCountRow?.cnt ?? 0),
+      decemberWindowMatches: Number(decWindowRow?.cnt ?? 0),
+      predictionsCount: Number(predictionsRow?.cnt ?? 0),
+      referralsPreservedCount: Number(referralsRow?.cnt ?? 0),
+      backupsCount: listDatabaseBackups().length,
     },
     charts: {
       proposalsByDay,

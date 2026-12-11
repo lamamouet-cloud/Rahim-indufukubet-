@@ -14,18 +14,42 @@
     color-scheme: dark;
   }
 
-  html,
-  body {
+  html {
     width: 100%;
     max-width: 100%;
-    min-height: 100dvh;
+    min-height: 100%;
+    height: auto;
     overflow-y: auto;
-    overflow-x: hidden;
+    overflow-x: clip;
+    touch-action: pan-y;
+    overscroll-behavior-y: contain;
     -webkit-text-size-adjust: 100%;
     -webkit-tap-highlight-color: transparent;
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    width: 100%;
+    max-width: 100%;
+    min-height: 100%;
+    height: auto;
+    overflow-y: visible;
+    overflow-x: clip;
+    touch-action: pan-y;
+    overscroll-behavior-y: contain;
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  .scroll-container {
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-y;
   }
 
   #root {
@@ -36,14 +60,14 @@
   button,
   a,
   [role="button"] {
-    touch-action: manipulation;
+    touch-action: pan-x pan-y;
   }
 
   input,
   select,
   textarea {
     font-size: max(16px, 0.875rem);
-    touch-action: manipulation;
+    touch-action: pan-y;
   }
 
   h1, h2, h3, .font-display {

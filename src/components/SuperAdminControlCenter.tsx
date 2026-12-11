@@ -1052,7 +1052,7 @@ export function SuperAdminControlCenter({
   const maxSportVal = Math.max(1, ...sportBreakdown.map((s) => s.count));
 
   return (
-    <div className="min-h-[82vh] bg-[#080D1A] text-[#FFFFFF] rounded-2xl border border-[#1E293B] overflow-hidden flex flex-col lg:flex-row">
+    <div className="min-h-[82vh] bg-[#080D1A] text-[#FFFFFF] rounded-2xl border border-[#1E293B] overflow-x-clip flex flex-col lg:flex-row">
       {/* Desktop Sidebar */}
       <aside
         className={`hidden lg:flex flex-col border-r border-[#1E293B] bg-[#0F172A] shrink-0 transition-all duration-200 ${

@@ -1,9 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseBackupInfo } from '../src/types/game.ts';
 
 const dataDir = path.resolve(process.cwd(), 'data');
+const backupsDir = path.join(dataDir, 'backups');
 fs.mkdirSync(dataDir, { recursive: true });
+fs.mkdirSync(backupsDir, { recursive: true });
 const dbPath = path.join(dataDir, 'indufuku.db');
 
 export const db = new DatabaseSync(dbPath);
@@ -764,6 +767,26 @@ export function initDatabase(): void {
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS user_match_predictions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      match_id TEXT NOT NULL,
+      predicted_outcome TEXT NOT NULL,
+      predicted_home_score INTEGER,
+      predicted_away_score INTEGER,
+      predicted_corners_total INTEGER,
+      predicted_yellow_cards_total INTEGER,
+      predicted_red_card INTEGER,
+      predicted_half_time_outcome TEXT,
+      notes TEXT,
+      status TEXT NOT NULL DEFAULT 'PENDING',
+      points_awarded INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      settled_at TEXT,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY (match_id) REFERENCES football_matches(id) ON DELETE CASCADE
+    );
+
     CREATE INDEX IF NOT EXISTS idx_loto_entries_user ON loto_entries(user_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_exchange_status ON p2p_exchange_offers(status, created_at DESC);
   `);
@@ -1015,12 +1038,33 @@ export function initDatabase(): void {
   // Add play_only_fcfa & leaderboard_approved & play_only_used_fcfa columns safely (never drops or clears users)
   ensureColumn('users', 'play_only_fcfa', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('users', 'leaderboard_approved', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('users', 'profile_protected', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('users', 'updated_at', "TEXT NOT NULL DEFAULT ''");
   ensureColumn('sports_tickets', 'play_only_used_fcfa', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('game_sessions', 'play_only_used_fcfa', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('game_sessions', 'guest_play_only_used_fcfa', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('casino_rounds', 'play_only_used_fcfa', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('match_proposals', 'submitted_by_user_id', 'TEXT');
   ensureColumn('match_proposals', 'submitted_by_username', 'TEXT');
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS manual_delete_authorizations (
+      user_id TEXT PRIMARY KEY,
+      authorized_by TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    );
+
+    CREATE TRIGGER IF NOT EXISTS block_automatic_user_deletion
+    BEFORE DELETE ON users
+    FOR EACH ROW
+    WHEN NOT EXISTS (
+      SELECT 1 FROM manual_delete_authorizations
+      WHERE user_id = OLD.id AND expires_at >= datetime('now')
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'Protection permanente : suppression automatique de profil utilisateur bloquée.');
+    END;
+  `);
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS player_transfers (
@@ -1150,6 +1194,130 @@ export function initDatabase(): void {
       ).run(migrationKey, now);
     });
   }
+
+  // Non-destructive columns for the 10 sports analytics modules & AI insights
+  const analyticsMatchColumns: Array<[string, string]> = [
+    ['yellow_cards_home', 'INTEGER'],
+    ['yellow_cards_away', 'INTEGER'],
+    ['red_cards_home', 'INTEGER'],
+    ['red_cards_away', 'INTEGER'],
+    ['possession_home', 'INTEGER'],
+    ['possession_away', 'INTEGER'],
+    ['shots_on_target_home', 'INTEGER'],
+    ['shots_on_target_away', 'INTEGER'],
+    ['team_stats_json', "TEXT NOT NULL DEFAULT '{}'"],
+    ['h2h_history_json', "TEXT NOT NULL DEFAULT '[]'"],
+    ['performance_analysis', 'TEXT'],
+    ['predicted_outcome', 'TEXT'],
+    ['predicted_score', 'TEXT'],
+    ['confidence_level', 'TEXT'],
+    ['confidence_percent', 'INTEGER'],
+    ['data_sources_json', "TEXT NOT NULL DEFAULT '[]'"],
+    ['last_refreshed_at', 'TEXT'],
+  ];
+  for (const [col, def] of analyticsMatchColumns) {
+    ensureColumn('football_matches', col, def);
+    ensureColumn('match_proposals', col, def);
+  }
+  ensureColumn('match_proposals', 'home_score', 'INTEGER');
+  ensureColumn('match_proposals', 'away_score', 'INTEGER');
+  ensureColumn('match_proposals', 'half_time_home', 'INTEGER');
+  ensureColumn('match_proposals', 'half_time_away', 'INTEGER');
+  ensureColumn('match_proposals', 'corners_home', 'INTEGER');
+  ensureColumn('match_proposals', 'corners_away', 'INTEGER');
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS user_match_predictions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      match_id TEXT NOT NULL,
+      match_label TEXT NOT NULL,
+      competition_name TEXT NOT NULL DEFAULT '',
+      kickoff_at TEXT NOT NULL DEFAULT '',
+      predicted_outcome TEXT NOT NULL,
+      predicted_score_home INTEGER,
+      predicted_score_away INTEGER,
+      predicted_total_corners INTEGER,
+      predicted_yellow_cards INTEGER,
+      predicted_red_cards INTEGER,
+      predicted_half_time TEXT,
+      note TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'EN_ATTENTE',
+      points_earned INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      settled_at TEXT,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_predictions_user ON user_match_predictions(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_predictions_match ON user_match_predictions(match_id, created_at DESC);
+  `);
+
+  // Ensure automated periodic backup on startup (throttled to 6 hours) without touching pre-update backups
+  try {
+    const existingAuto = listDatabaseBackups().filter((b) => !b.isPreUpdate);
+    const latestMs = existingAuto[0] ? new Date(existingAuto[0].createdAt).getTime() : 0;
+    if (!latestMs || Date.now() - latestMs > 6 * 3600 * 1000) {
+      createAutomatedDatabaseBackup('startup');
+    }
+  } catch (backupErr) {
+    console.warn('Automated startup DB backup skipped:', backupErr);
+  }
+}
+
+export function listDatabaseBackups(): DatabaseBackupInfo[] {
+  fs.mkdirSync(backupsDir, { recursive: true });
+  const files = fs
+    .readdirSync(backupsDir)
+    .filter((f) => f.endsWith('.db'));
+
+  return files
+    .map((filename) => {
+      const fullPath = path.join(backupsDir, filename);
+      const stat = fs.statSync(fullPath);
+      return {
+        filename,
+        sizeBytes: stat.size,
+        createdAt: stat.mtime.toISOString(),
+        isPreUpdate: filename.startsWith('pre-update-'),
+      };
+    })
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+}
+
+export function createAutomatedDatabaseBackup(reason = 'manual'): DatabaseBackupInfo {
+  fs.mkdirSync(backupsDir, { recursive: true });
+  const safeReason = String(reason || 'manual').replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 24);
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const filename = `auto-backup-${safeReason}-${stamp}.db`;
+  const targetPath = path.join(backupsDir, filename);
+  const escaped = targetPath.replace(/'/g, "''");
+  db.exec(`VACUUM INTO '${escaped}';`);
+
+  // Prune only automated backups older than the latest 10 (NEVER delete pre-update-* files)
+  const autoFiles = fs
+    .readdirSync(backupsDir)
+    .filter((f) => f.startsWith('auto-backup-') && f.endsWith('.db'))
+    .map((f) => ({
+      name: f,
+      mtime: fs.statSync(path.join(backupsDir, f)).mtimeMs,
+    }))
+    .sort((a, b) => b.mtime - a.mtime);
+
+  for (const stale of autoFiles.slice(10)) {
+    try {
+      fs.unlinkSync(path.join(backupsDir, stale.name));
+    } catch {
+      // ignore
+    }
+  }
+
+  const stat = fs.statSync(targetPath);
+  return {
+    filename,
+    sizeBytes: stat.size,
+    createdAt: stat.mtime.toISOString(),
+    isPreUpdate: false,
+  };
 }
 
 export function writeAuditLog(params: {

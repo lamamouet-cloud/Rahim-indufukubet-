@@ -5638,6 +5638,9 @@ footballAndAdminRouter.delete(
 
     try {
       runAtomic(() => {
+        db.prepare(
+          "INSERT OR REPLACE INTO manual_delete_authorizations (user_id, authorized_by, expires_at) VALUES (?, ?, datetime('now', '+30 seconds'))"
+        ).run(targetId, actorId);
         db.prepare('DELETE FROM sessions WHERE user_id = ?').run(targetId);
         db.prepare('DELETE FROM auth_tokens WHERE user_id = ?').run(targetId);
         db.prepare('DELETE FROM notifications WHERE user_id = ?').run(targetId);
@@ -5664,6 +5667,7 @@ footballAndAdminRouter.delete(
         db.prepare('DELETE FROM game_sessions WHERE host_user_id = ? OR guest_user_id = ?').run(targetId, targetId);
         db.prepare('DELETE FROM player_transfers WHERE from_user_id = ? OR to_user_id = ?').run(targetId, targetId);
         db.prepare('DELETE FROM users WHERE id = ?').run(targetId);
+        db.prepare('DELETE FROM manual_delete_authorizations WHERE user_id = ?').run(targetId);
       });
     } catch (err) {
       res.status(400).json({

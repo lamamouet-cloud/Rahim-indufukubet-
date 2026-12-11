@@ -13,7 +13,8 @@ import {
   X,
 } from 'lucide-react';
 import { FinancialConfig, ThemeId, UserAccount } from '../types/game';
-import { apiRequest, setAuthToken } from '../utils/api';
+import { googleSignIn, syncFirebaseUserProfile } from '../lib/firebase';
+import { apiRequest, setAuthToken, setCachedUser } from '../utils/api';
 
 interface AuthScreenProps {
   themeId: ThemeId;
@@ -230,7 +231,10 @@ export function AuthScreen({
     setLoading(true);
     try {
       const res = await apiRequest<{
-        requiresEmailVerification: boolean;
+        ok?: boolean;
+        requiresEmailVerification?: boolean;
+        token?: string;
+        user?: UserAccount;
         email: string;
         message: string;
         previewCode?: string;
@@ -250,6 +254,12 @@ export function AuthScreen({
           preferredTheme: themeId,
         },
       });
+      if (res.token && res.user) {
+        setAuthToken(res.token);
+        setCachedUser(res.user);
+        onAuthenticated(res.user);
+        return;
+      }
       setPendingEmail(res.email);
       setVerifyPreviewCode(res.previewCode ?? null);
       setInfoMessage(res.message);
@@ -361,6 +371,68 @@ export function AuthScreen({
       setLoginMethod('password');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Échec réinitialisation.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    setError(null);
+    setInfoMessage(null);
+    setLoading(true);
+    try {
+      const { user: fbUser, idToken, accessToken } = await googleSignIn();
+      const response = await fetch('/api/auth/firebase-google', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          displayName: fbUser.displayName ?? '',
+          preferredTheme: themeId,
+        }),
+      });
+      const data = (await response.json()) as {
+        ok?: boolean;
+        token?: string;
+        user?: UserAccount;
+        error?: string;
+      };
+      if (!response.ok || !data.token || !data.user) {
+        throw new Error(
+          data.error || 'Échec de connexion avec Google.'
+        );
+      }
+      setAuthToken(data.token);
+      void syncFirebaseUserProfile({
+        uid: fbUser.uid,
+        username: data.user.username,
+        email: data.user.email,
+        phone: data.user.phone || '',
+        preferredTheme: data.user.preferredTheme || themeId,
+      }).catch((err) => {
+        console.warn('Firestore profile sync warning:', err);
+      });
+
+      if (accessToken) {
+        void fetch('/api/contacts/sync', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({ googleAccessToken: accessToken }),
+        }).catch(() => {});
+      }
+
+      onAuthenticated(data.user);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Impossible de finaliser la connexion Google.'
+      );
     } finally {
       setLoading(false);
     }
@@ -597,6 +669,37 @@ export function AuthScreen({
                 {loginMethod === 'password'
                   ? 'Connexion avec un code email'
                   : 'Connexion avec mot de passe'}
+              </button>
+
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => void handleGoogleSignIn()}
+                className="w-full rounded-xl bg-[#FFFFFF] hover:bg-[#F8FAFC] border border-[#747775] px-4 py-3 text-sm font-semibold text-[#1F1F1F] inline-flex items-center justify-center gap-3 cursor-pointer min-h-[46px] shadow-xs disabled:opacity-60"
+              >
+                <svg
+                  className="w-5 h-5 shrink-0"
+                  viewBox="0 0 48 48"
+                  aria-hidden="true"
+                >
+                  <path
+                    fill="#EA4335"
+                    d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+                  />
+                  <path
+                    fill="#4285F4"
+                    d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+                  />
+                  <path
+                    fill="#FBBC05"
+                    d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
+                  />
+                  <path
+                    fill="#34A853"
+                    d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+                  />
+                </svg>
+                <span>Continuer avec Google</span>
               </button>
             </form>
           )}

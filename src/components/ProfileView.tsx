@@ -6,16 +6,20 @@ import {
   Banknote,
   BookOpen,
   CheckCircle2,
+  Cloud,
   Copy,
   CreditCard,
+  Download,
   Gamepad2,
   Gift,
   HelpCircle,
   Image as ImageIcon,
   Laptop,
+  Lock,
   MessageCircle,
   MessageSquare,
   Palette,
+  RefreshCw,
   Share2,
   ShieldCheck,
   SlidersHorizontal,
@@ -23,6 +27,8 @@ import {
   Trophy,
   Upload,
   User as UserIcon,
+  UserPlus,
+  Users,
   Wallet,
 } from 'lucide-react';
 import { THEMES, type ThemeConfig } from '../data/themes';
@@ -42,6 +48,15 @@ import type {
   UserAccount,
   WithdrawalRecord,
 } from '../types/game';
+import {
+  auth,
+  authFetch,
+  getGoogleAccessToken,
+  googleSignIn,
+  loadContactsFromFirestore,
+  saveContactsToFirestore,
+  syncFirebaseUserProfile,
+} from '../lib/firebase';
 import { apiRequest } from '../utils/api';
 import { calculateGradeOutOf20, formatFcfa } from '../utils/phonetics';
 import { OperatorLogo } from './OperatorLogo';
@@ -86,6 +101,7 @@ async function compressKycImage(file: File): Promise<string> {
 
 type ProfileSubTab =
   | 'INFO'
+  | 'CONTACTS'
   | 'REFERRALS'
   | 'LEADERBOARD'
   | 'TRANSFER'
@@ -202,6 +218,29 @@ export function ProfileView({
 
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [backupSyncing, setBackupSyncing] = useState(false);
+  const [backupDownloading, setBackupDownloading] = useState(false);
+  const [lastBackupSyncAt, setLastBackupSyncAt] = useState<string | null>(null);
+
+  // Google Contacts (People API + Cloud SQL + Firestore)
+  const [googleContacts, setGoogleContacts] = useState<
+    Array<{
+      id: string | number;
+      resourceName: string;
+      displayName: string;
+      email: string;
+      phone: string;
+      organization: string;
+    }>
+  >([]);
+  const [contactSearch, setContactSearch] = useState('');
+  const [contactsLoading, setContactsLoading] = useState(false);
+  const [googleConnected, setGoogleConnected] = useState(Boolean(auth.currentUser));
+  const [newContactFirst, setNewContactFirst] = useState('');
+  const [newContactLast, setNewContactLast] = useState('');
+  const [newContactEmail, setNewContactEmail] = useState('');
+  const [newContactPhone, setNewContactPhone] = useState('');
+  const [confirmCreateContactOpen, setConfirmCreateContactOpen] = useState(false);
 
   const loadExtras = useCallback(async (p: string) => {
     try {
@@ -235,6 +274,192 @@ export function ProfileView({
     void loadExtras(period);
   }, [loadExtras, period]);
 
+  const loadSyncedContacts = useCallback(async () => {
+    const currentUser = auth.currentUser;
+    if (!currentUser) return;
+    setGoogleConnected(true);
+    try {
+      const res = await authFetch('/api/contacts');
+      if (res.ok) {
+        const data = (await res.json()) as {
+          contacts?: Array<{
+            id: number | string;
+            resourceName: string;
+            displayName: string;
+            email: string;
+            phone: string;
+            organization: string;
+          }>;
+        };
+        if (Array.isArray(data.contacts) && data.contacts.length > 0) {
+          setGoogleContacts(data.contacts);
+          return;
+        }
+      }
+      const fsContacts = await loadContactsFromFirestore(currentUser.uid);
+      if (fsContacts.length > 0) {
+        setGoogleContacts(fsContacts);
+      }
+    } catch {
+      // ignore transient error until user triggers sync
+    }
+  }, []);
+
+  useEffect(() => {
+    if (subTab === 'CONTACTS' && auth.currentUser) {
+      void loadSyncedContacts();
+    }
+  }, [subTab, loadSyncedContacts]);
+
+  const handleConnectGoogleContacts = async () => {
+    setError(null);
+    setFeedback(null);
+    setContactsLoading(true);
+    try {
+      const { user: fbUser, accessToken } = await googleSignIn();
+      setGoogleConnected(true);
+      await syncFirebaseUserProfile({
+        uid: fbUser.uid,
+        username: user.username,
+        email: fbUser.email || user.email,
+        phone: user.phone || '',
+        preferredTheme: user.preferredTheme || 'classique',
+      }).catch(() => {});
+
+      const res = await authFetch('/api/contacts/sync', {
+        method: 'POST',
+        body: JSON.stringify({ googleAccessToken: accessToken || '' }),
+      });
+      const data = (await res.json()) as {
+        contacts?: Array<{
+          id: number | string;
+          resourceName: string;
+          displayName: string;
+          email: string;
+          phone: string;
+          organization: string;
+        }>;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Échec de synchronisation Google Contacts.');
+      }
+      const list = data.contacts ?? [];
+      setGoogleContacts(list);
+      if (list.length > 0) {
+        await saveContactsToFirestore(fbUser.uid, list).catch(() => {});
+      }
+      setFeedback(
+        `${list.length} contact(s) Google synchronisé(s) et sauvegardé(s).`
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Impossible de connecter Google Contacts.'
+      );
+    } finally {
+      setContactsLoading(false);
+    }
+  };
+
+  const handleSyncContactsNow = async () => {
+    const token = getGoogleAccessToken();
+    if (!auth.currentUser || !token) {
+      await handleConnectGoogleContacts();
+      return;
+    }
+    setError(null);
+    setFeedback(null);
+    setContactsLoading(true);
+    try {
+      const res = await authFetch('/api/contacts/sync', {
+        method: 'POST',
+        body: JSON.stringify({ googleAccessToken: token }),
+      });
+      const data = (await res.json()) as {
+        contacts?: Array<{
+          id: number | string;
+          resourceName: string;
+          displayName: string;
+          email: string;
+          phone: string;
+          organization: string;
+        }>;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Erreur synchronisation contacts.');
+      }
+      const list = data.contacts ?? [];
+      setGoogleContacts(list);
+      if (list.length > 0 && auth.currentUser) {
+        await saveContactsToFirestore(auth.currentUser.uid, list).catch(() => {});
+      }
+      setFeedback(`${list.length} contact(s) synchronisé(s).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erreur synchronisation.');
+    } finally {
+      setContactsLoading(false);
+    }
+  };
+
+  const handleConfirmCreateGoogleContact = async () => {
+    const token = getGoogleAccessToken();
+    if (!auth.currentUser || !token) {
+      setConfirmCreateContactOpen(false);
+      await handleConnectGoogleContacts();
+      return;
+    }
+    setError(null);
+    setFeedback(null);
+    setContactsLoading(true);
+    try {
+      const res = await authFetch('/api/contacts/create', {
+        method: 'POST',
+        body: JSON.stringify({
+          googleAccessToken: token,
+          givenName: newContactFirst.trim(),
+          familyName: newContactLast.trim(),
+          email: newContactEmail.trim(),
+          phone: newContactPhone.trim(),
+          confirmed: true,
+        }),
+      });
+      const data = (await res.json()) as {
+        contacts?: Array<{
+          id: number | string;
+          resourceName: string;
+          displayName: string;
+          email: string;
+          phone: string;
+          organization: string;
+        }>;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Erreur création contact.');
+      }
+      const list = data.contacts ?? [];
+      setGoogleContacts(list);
+      if (list.length > 0 && auth.currentUser) {
+        await saveContactsToFirestore(auth.currentUser.uid, list).catch(() => {});
+      }
+      setNewContactFirst('');
+      setNewContactLast('');
+      setNewContactEmail('');
+      setNewContactPhone('');
+      setConfirmCreateContactOpen(false);
+      setFeedback('Nouveau contact ajouté dans Google Contacts.');
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Échec de création du contact.'
+      );
+    } finally {
+      setContactsLoading(false);
+    }
+  };
+
   const handleSaveProfile = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -255,9 +480,86 @@ export function ProfileView({
         },
       });
       onUserUpdated(res.user);
-      setFeedback('Profil et limites mis à jour.');
+      if (auth.currentUser) {
+        void syncFirebaseUserProfile({
+          uid: auth.currentUser.uid,
+          username: res.user.username,
+          email: res.user.email,
+          phone: res.user.phone || '',
+          preferredTheme: res.user.preferredTheme || theme.id,
+        }).catch(() => {});
+      }
+      setFeedback('Profil, limites et sauvegardes Cloud mis à jour.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erreur profil.');
+    }
+  };
+
+  const handleSyncPermanentBackup = async () => {
+    setError(null);
+    setFeedback(null);
+    setBackupSyncing(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        updatedAt?: string;
+        usersCount?: number;
+        sessionsCount?: number;
+      }>('/api/me/backup/sync-now', { method: 'POST' });
+
+      if (auth.currentUser) {
+        await syncFirebaseUserProfile({
+          uid: auth.currentUser.uid,
+          username: user.username,
+          email: user.email,
+          phone: user.phone || '',
+          preferredTheme: user.preferredTheme || theme.id,
+        }).catch(() => {});
+      }
+
+      setLastBackupSyncAt(res.updatedAt || new Date().toISOString());
+      setFeedback(
+        'Sauvegardes Cloud Run, Cloud SQL et AI Studio Firebase synchronisées avec succès.'
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Erreur lors de la synchronisation des sauvegardes.'
+      );
+    } finally {
+      setBackupSyncing(false);
+    }
+  };
+
+  const handleDownloadGitHubBackup = async () => {
+    setError(null);
+    setFeedback(null);
+    setBackupDownloading(true);
+    try {
+      const data = await apiRequest<Record<string, unknown>>('/api/me/backup');
+      const blob = new Blob([JSON.stringify(data, null, 2)], {
+        type: 'application/json',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `indufuku-sauvegarde-${user.id}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setFeedback(
+        'Sauvegarde GitHub / JSON exportée (sans mots de passe ni jetons secrets).'
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Impossible de télécharger la sauvegarde JSON.'
+      );
+    } finally {
+      setBackupDownloading(false);
     }
   };
 
@@ -652,6 +954,7 @@ export function ProfileView({
         {(
           [
             ['INFO', 'Infos & Sécurité', UserIcon],
+            ['CONTACTS', `Contacts (${googleContacts.length})`, Users],
             ['TRANSFER', 'Transfert Joueur', ArrowLeftRight],
             ['DEPOSITS', `Dépôts (${deposits.length})`, Wallet],
             ['WITHDRAWALS', `Retraits (${withdrawals.length})`, CreditCard],
@@ -1020,6 +1323,91 @@ export function ProfileView({
               </div>
             </section>
           </div>
+
+          {/* Sauvegardes Permanentes (Cloud SQL · Cloud Run · AI Studio · Export GitHub JSON) */}
+          <section className={`rounded-2xl border p-5 sm:p-6 space-y-4 ${theme.cardClass}`}>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <Cloud className="w-5 h-5 text-[#10B981]" aria-hidden="true" />
+                <div>
+                  <h2 className="font-display text-lg sm:text-xl font-bold">
+                    Sauvegardes Permanentes &amp; Continuité à Vie
+                  </h2>
+                  <p className={`text-xs ${theme.textSecondaryClass}`}>
+                    Votre compte et vos données restent actifs et synchronisés en permanence entre Cloud SQL, le coffre interne Cloud Run, AI Studio Firebase et votre export GitHub JSON.
+                  </p>
+                </div>
+              </div>
+              {lastBackupSyncAt && (
+                <span className="text-[11px] font-mono-tabular px-2.5 py-1 rounded-lg bg-[#059669] text-[#FFFFFF] font-bold whitespace-nowrap">
+                  Synchro : {new Date(lastBackupSyncAt).toLocaleTimeString('fr-FR')}
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div className={`rounded-xl border p-3.5 space-y-1 ${theme.cardMutedClass}`}>
+                <div className="flex items-center gap-1.5 font-bold text-[#059669]">
+                  <Lock className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Session à vie active</span>
+                </div>
+                <p className={theme.textSecondaryClass}>
+                  Connexion maintenue en continu sans expiration ni coupure automatique.
+                </p>
+              </div>
+              <div className={`rounded-xl border p-3.5 space-y-1 ${theme.cardMutedClass}`}>
+                <div className="flex items-center gap-1.5 font-bold text-[#059669]">
+                  <ShieldCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Suppression auto bloquée</span>
+                </div>
+                <p className={theme.textSecondaryClass}>
+                  Protection SQLite &amp; Firestore active : aucun profil ne peut être supprimé automatiquement.
+                </p>
+              </div>
+              <div className={`rounded-xl border p-3.5 space-y-1 ${theme.cardMutedClass}`}>
+                <div className="flex items-center gap-1.5 font-bold text-[#2563EB]">
+                  <Cloud className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Cloud SQL · Cloud Run · AI Studio</span>
+                </div>
+                <p className={theme.textSecondaryClass}>
+                  Double sauvegarde automatique horodatée et restauration au redémarrage.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-3">
+              <button
+                type="button"
+                disabled={backupSyncing}
+                onClick={() => void handleSyncPermanentBackup()}
+                className={`min-h-[44px] inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs sm:text-sm font-bold cursor-pointer ${theme.accentBgClass}`}
+              >
+                <RefreshCw
+                  className={`w-4 h-4 ${backupSyncing ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>
+                  {backupSyncing
+                    ? 'Synchronisation...'
+                    : 'Synchroniser maintenant'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={backupDownloading}
+                onClick={() => void handleDownloadGitHubBackup()}
+                className={`min-h-[44px] inline-flex items-center gap-2 rounded-xl border px-4 py-2.5 text-xs sm:text-sm font-bold cursor-pointer ${theme.buttonSecondaryClass}`}
+              >
+                <Download className="w-4 h-4" aria-hidden="true" />
+                <span>
+                  {backupDownloading
+                    ? 'Préparation JSON...'
+                    : 'Télécharger sauvegarde GitHub / JSON'}
+                </span>
+              </button>
+            </div>
+          </section>
 
           {/* Réclamations */}
           <section className={`rounded-2xl border p-5 sm:p-6 space-y-4 ${theme.cardClass}`}>
@@ -1818,6 +2206,260 @@ export function ProfileView({
             </table>
           </div>
         </section>
+      )}
+
+      {/* SUB-TAB 8 : CONTACTS GOOGLE (PEOPLE API + CLOUD SQL + FIRESTORE) */}
+      {subTab === 'CONTACTS' && (
+        <div className="space-y-6">
+          <section className={`rounded-2xl border p-5 sm:p-6 space-y-4 ${theme.cardClass}`}>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <Users className="w-5 h-5 text-[#2563EB]" aria-hidden="true" />
+                <div>
+                  <h2 className="font-display text-xl font-bold">
+                    Google Contacts &amp; Réseau Joueurs
+                  </h2>
+                  <p className={`text-xs ${theme.textSecondaryClass}`}>
+                    Synchronisez vos contacts Google pour retrouver et parrainer vos amis facilement.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                {!googleConnected || !getGoogleAccessToken() ? (
+                  <button
+                    type="button"
+                    disabled={contactsLoading}
+                    onClick={() => void handleConnectGoogleContacts()}
+                    className="min-h-[44px] rounded-xl bg-[#FFFFFF] hover:bg-[#F8FAFC] border border-[#747775] px-4 py-2 text-xs sm:text-sm font-semibold text-[#1F1F1F] inline-flex items-center gap-2.5 cursor-pointer"
+                  >
+                    <svg className="w-4 h-4 shrink-0" viewBox="0 0 48 48" aria-hidden="true">
+                      <path
+                        fill="#EA4335"
+                        d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+                      />
+                      <path
+                        fill="#4285F4"
+                        d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+                      />
+                      <path
+                        fill="#FBBC05"
+                        d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
+                      />
+                      <path
+                        fill="#34A853"
+                        d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+                      />
+                    </svg>
+                    <span>
+                      {contactsLoading
+                        ? 'Connexion...'
+                        : 'Connecter Google Contacts'}
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={contactsLoading}
+                    onClick={() => void handleSyncContactsNow()}
+                    className={`min-h-[44px] inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs sm:text-sm font-bold cursor-pointer ${theme.accentBgClass}`}
+                  >
+                    <RefreshCw
+                      className={`w-4 h-4 ${contactsLoading ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>
+                      {contactsLoading
+                        ? 'Synchronisation...'
+                        : 'Synchroniser Google Contacts'}
+                    </span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
+              <input
+                type="search"
+                value={contactSearch}
+                onChange={(e) => setContactSearch(e.target.value)}
+                placeholder="Rechercher un contact par nom, email ou numéro..."
+                className={`flex-1 rounded-xl border px-3.5 py-2.5 text-sm ${theme.inputClass}`}
+              />
+              <span className={`text-xs font-semibold ${theme.textSecondaryClass}`}>
+                {googleContacts.length} contact(s) synchronisé(s)
+              </span>
+            </div>
+
+            {googleContacts.length === 0 ? (
+              <div className={`rounded-xl border p-5 text-center text-xs ${theme.cardMutedClass}`}>
+                Aucun contact synchronisé pour le moment. Cliquez sur{' '}
+                <strong>Connecter Google Contacts</strong> pour importer votre carnet d&apos;adresses Google.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-[420px] overflow-y-auto scroll-container pr-1">
+                {googleContacts
+                  .filter((c) => {
+                    const q = contactSearch.trim().toLowerCase();
+                    if (!q) return true;
+                    return (
+                      c.displayName.toLowerCase().includes(q) ||
+                      c.email.toLowerCase().includes(q) ||
+                      c.phone.toLowerCase().includes(q) ||
+                      c.organization.toLowerCase().includes(q)
+                    );
+                  })
+                  .map((c) => (
+                    <div
+                      key={`${c.resourceName}-${c.id}`}
+                      className={`rounded-xl border p-3.5 flex items-center justify-between gap-3 ${theme.cardMutedClass}`}
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="font-bold text-sm truncate">
+                          {c.displayName || 'Contact'}
+                        </div>
+                        {c.email && (
+                          <div className={`text-xs truncate ${theme.textSecondaryClass}`}>
+                            {c.email}
+                          </div>
+                        )}
+                        {c.phone && (
+                          <div className="text-xs font-mono-tabular font-semibold">
+                            {c.phone}
+                          </div>
+                        )}
+                        {c.organization && (
+                          <div className={`text-[11px] truncate ${theme.textSecondaryClass}`}>
+                            {c.organization}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopyText(
+                            `Rejoins INDUFUKUBET avec mon code ${user.promoCode} !`,
+                            `Invitation pour ${c.displayName}`
+                          )
+                        }
+                        className={`px-3 py-2 rounded-lg text-xs font-bold shrink-0 cursor-pointer ${theme.buttonSecondaryClass}`}
+                      >
+                        Inviter
+                      </button>
+                    </div>
+                  ))}
+              </div>
+            )}
+          </section>
+
+          {/* Ajouter un contact dans Google Contacts avec confirmation explicite */}
+          <section className={`rounded-2xl border p-5 sm:p-6 space-y-4 ${theme.cardClass}`}>
+            <div className="flex items-center gap-2">
+              <UserPlus className="w-5 h-5 text-[#059669]" aria-hidden="true" />
+              <h3 className="font-display text-lg font-bold">
+                Ajouter un contact Google
+              </h3>
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!newContactFirst.trim() && !newContactEmail.trim() && !newContactPhone.trim()) {
+                  setError('Veuillez saisir au moins un prénom, email ou téléphone.');
+                  return;
+                }
+                setError(null);
+                setConfirmCreateContactOpen(true);
+              }}
+              className="space-y-3"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <input
+                  type="text"
+                  value={newContactFirst}
+                  onChange={(e) => setNewContactFirst(e.target.value)}
+                  placeholder="Prénom"
+                  className={`rounded-xl border px-3 py-2.5 text-sm ${theme.inputClass}`}
+                />
+                <input
+                  type="text"
+                  value={newContactLast}
+                  onChange={(e) => setNewContactLast(e.target.value)}
+                  placeholder="Nom"
+                  className={`rounded-xl border px-3 py-2.5 text-sm ${theme.inputClass}`}
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <input
+                  type="email"
+                  value={newContactEmail}
+                  onChange={(e) => setNewContactEmail(e.target.value)}
+                  placeholder="Adresse email"
+                  className={`rounded-xl border px-3 py-2.5 text-sm ${theme.inputClass}`}
+                />
+                <input
+                  type="tel"
+                  value={newContactPhone}
+                  onChange={(e) => setNewContactPhone(e.target.value)}
+                  placeholder="Téléphone"
+                  className={`rounded-xl border px-3 py-2.5 text-sm ${theme.inputClass}`}
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={contactsLoading}
+                className={`min-h-[44px] rounded-xl px-5 py-2.5 text-sm font-bold cursor-pointer ${theme.accentBgClass}`}
+              >
+                Préparer l&apos;ajout dans Google Contacts
+              </button>
+            </form>
+          </section>
+
+          {confirmCreateContactOpen && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              className="fixed inset-0 z-50 bg-[#090D16] flex items-center justify-center p-4"
+            >
+              <div className={`max-w-md w-full rounded-2xl border p-6 space-y-4 ${theme.cardClass}`}>
+                <h3 className="font-display text-lg font-extrabold">
+                  Confirmer la création du contact Google
+                </h3>
+                <p className={`text-xs ${theme.textSecondaryClass}`}>
+                  Voulez-vous vraiment ajouter ce contact à votre compte Google Contacts ?
+                </p>
+                <div className={`rounded-xl border p-3 text-xs space-y-1 ${theme.cardMutedClass}`}>
+                  <div>
+                    <strong>Nom complet :</strong>{' '}
+                    {`${newContactFirst} ${newContactLast}`.trim() || '—'}
+                  </div>
+                  <div>
+                    <strong>Email :</strong> {newContactEmail || '—'}
+                  </div>
+                  <div>
+                    <strong>Téléphone :</strong> {newContactPhone || '—'}
+                  </div>
+                </div>
+                <div className="flex gap-2 justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmCreateContactOpen(false)}
+                    className={`min-h-[44px] px-4 py-2 rounded-xl text-xs font-bold cursor-pointer ${theme.buttonSecondaryClass}`}
+                  >
+                    Annuler
+                  </button>
+                  <button
+                    type="button"
+                    disabled={contactsLoading}
+                    onClick={() => void handleConfirmCreateGoogleContact()}
+                    className="min-h-[44px] px-4 py-2 rounded-xl text-xs font-bold bg-[#059669] hover:bg-[#047857] text-[#FFFFFF] cursor-pointer"
+                  >
+                    {contactsLoading ? 'Création...' : 'Confirmer la création'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
       )}
     </div>
   );

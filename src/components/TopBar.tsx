@@ -9,6 +9,7 @@ import {
   Search,
   Ticket,
   User as UserIcon,
+  Users,
   X,
 } from 'lucide-react';
 import { ThemeConfig } from '../data/themes';
@@ -354,7 +355,7 @@ export function MobileBottomNav({
     { id: 'HOME', label: 'Accueil', icon: Home },
     { id: 'LIVE', label: 'Live', icon: Radio, badge: liveCount, isLive: true },
     { id: 'ARCADE', label: 'Jeux', icon: Dices },
-    { id: 'COMMUNITY', label: 'Social', icon: Bot },
+    { id: 'COMMUNITY', label: 'Social', icon: Users },
     { id: 'COUPON', label: 'Coupons', icon: Ticket, badge: slipCount },
     { id: 'PROFILE', label: 'Profil', icon: UserIcon },
   ];

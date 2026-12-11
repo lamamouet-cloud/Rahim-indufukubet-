@@ -11,6 +11,7 @@ import {
   hashPassword,
   hashToken,
   recordFailedAttempt,
+  requireAdmin,
   requireAuth,
   sanitizeUserRow,
   verifyPassword,
@@ -24,6 +25,21 @@ import {
 } from '../services/messaging.ts';
 import { isOperatorApiConfigured } from '../services/payments.ts';
 import { applyBonusMovement, getFinancialConfig } from '../services/wallet.ts';
+import {
+  buildSanitizedBackupExport,
+  persistLifetimeVaultCheckpoint,
+  syncSqliteUserToCloudSql,
+} from '../services/accountRestore.ts';
+import {
+  deleteSessionFromCloudSqlByTokenHash,
+  getOrCreateFirebaseUserInCloudSql,
+  listSyncedContactsForUid,
+  saveSyncedContactsForUser,
+} from '../../src/db/users.ts';
+import {
+  requireFirebaseAuth,
+  type AuthRequest as FirebaseAuthRequest,
+} from '../../src/middleware/auth.ts';
 import { pushRealtimeEvent } from '../ws.ts';
 
 export const authAndProfileRouter = Router();
@@ -335,9 +351,9 @@ authAndProfileRouter.post('/auth/register', async (req, res) => {
         });
         return;
       }
-      if (sponsor && (Number(sponsor.suspended) === 1 || Number(sponsor.flagged_suspicious) === 1)) {
+      if (sponsor && Number(sponsor.suspended) === 1) {
         res.status(403).json({
-          error: 'Ce code de parrainage est temporairement bloqué pour contrôle anti-fraude.',
+          error: 'Ce code de parrainage est temporairement suspendu par l’administration.',
         });
         return;
       }
@@ -357,8 +373,8 @@ authAndProfileRouter.post('/auth/register', async (req, res) => {
         first_name, last_name, email, phone, whatsapp, birth_date,
         account_status, email_verified, whatsapp_verified, accepted_terms_at,
         promo_code, promo_code_active, referred_by_user_id, referred_by_code,
-        preferred_theme, created_at
-      ) VALUES (?, ?, ?, ?, 'player', ?, ?, ?, ?, ?, ?, 'EN_ATTENTE_EMAIL', 0, 0, ?, ?, 0, ?, ?, ?, ?)`
+        preferred_theme, profile_protected, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'player', ?, ?, ?, ?, ?, ?, 'ACTIF', 1, 0, ?, ?, 1, ?, ?, ?, 1, ?, ?)`
     ).run(
       userId,
       username,
@@ -375,13 +391,14 @@ authAndProfileRouter.post('/auth/register', async (req, res) => {
       promoRow?.owner_user_id ? String(promoRow.owner_user_id) : null,
       promoRow ? String(promoRow.code) : null,
       String(preferredTheme ?? 'sombre'),
+      now,
       now
     );
 
     db.prepare(
       `INSERT INTO promo_codes (
         id, code, owner_user_id, type, reward_fcfa, active, description, created_at
-      ) VALUES (?, ?, ?, 'USER_REFERRAL', ?, 0, ?, ?)`
+      ) VALUES (?, ?, ?, 'USER_REFERRAL', ?, 1, ?, ?)`
     ).run(
       `PRM-${userId}`,
       personalPromoCode,
@@ -399,16 +416,22 @@ authAndProfileRouter.post('/auth/register', async (req, res) => {
       db.prepare(
         `INSERT INTO referrals (
           id, referrer_user_id, referred_user_id, promo_code, reward_fcfa, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, 'EN_ATTENTE', ?)`
+        ) VALUES (?, ?, ?, ?, ?, 'VALIDE', ?)`
       ).run(refId, referrerId, userId, String(promoRow.code), reward, now);
 
       db.prepare(
         'UPDATE promo_codes SET uses_count = uses_count + 1 WHERE id = ?'
       ).run(String(promoRow.id));
 
-      db.prepare(
-        'UPDATE users SET bonus_pending_fcfa = bonus_pending_fcfa + ? WHERE id = ?'
-      ).run(reward, referrerId);
+      applyBonusMovement({
+        userId: referrerId,
+        type: 'BONUS_CREDIT',
+        amountFcfa: reward,
+        bonusDelta: reward,
+        validatedDelta: reward,
+        reference: refId,
+        metadata: { referredUserId: userId, promoCode: String(promoRow.code) },
+      });
     }
   });
 
@@ -417,58 +440,54 @@ authAndProfileRouter.post('/auth/register', async (req, res) => {
     const reward = Number(promoRow.reward_fcfa || cfg.referralRewardFcfa || 50);
     createNotification({
       userId: referrerId,
-      type: 'REFERRAL_RECORDED',
-      title: 'Nouveau parrainage enregistré',
-      message: `${cleanFirst} ${cleanLast} s’est inscrit avec votre code ${String(promoRow.code)}. La récompense de ${reward.toLocaleString('fr-FR')} FCFA est en attente de confirmation email et de validation.`,
+      type: 'REFERRAL_VALIDATED',
+      title: 'Nouveau filleul actif',
+      message: `${cleanFirst} ${cleanLast} a rejoint INDUFUKU avec votre code ${String(promoRow.code)}. +${reward.toLocaleString('fr-FR')} FCFA ajoutés à votre Bonus.`,
       metadata: { promoCode: String(promoRow.code), rewardFcfa: reward },
     });
     pushRealtimeEvent(referrerId, 'notification:new', {
-      type: 'REFERRAL_RECORDED',
+      type: 'REFERRAL_VALIDATED',
     });
   }
 
-  const { code, rawToken, expiresAt } = issueAuthToken({
-    userId,
-    email: cleanEmail,
-    purpose: 'VERIFY_EMAIL',
-    ttlMinutes: 30,
+  const sessionToken = createSessionToken(userId, {
+    deviceInfo: String(req.headers['user-agent'] || 'Navigateur Web'),
+    ipAddress: req.ip,
   });
 
-  const appUrl =
-    process.env.APP_URL?.trim() || `${req.protocol}://${req.get('host')}`;
-  const verifyLink = `${appUrl}/?verifyEmailToken=${encodeURIComponent(rawToken)}`;
+  const createdUser = db
+    .prepare('SELECT * FROM users WHERE id = ?')
+    .get(userId) as Record<string, unknown>;
 
-  const mailResult = await sendTransactionalEmail({
+  syncSqliteUserToCloudSql(userId);
+  void persistLifetimeVaultCheckpoint();
+
+  // Notification email de bienvenue non bloquante
+  void sendTransactionalEmail({
     to: cleanEmail,
-    subject: 'INDUFUKU — Confirmez votre adresse email',
-    text: `Bonjour ${cleanFirst},\n\nVotre code de confirmation INDUFUKU est : ${code}\nOu cliquez sur ce lien : ${verifyLink}\n\nCe code expire dans 30 minutes.`,
-  });
+    subject: 'INDUFUKU — Compte actif à vie',
+    text: `Bonjour ${cleanFirst},\n\nVotre compte INDUFUKU (${username}) est créé, actif et sauvegardé en permanence.`,
+  }).catch(() => {});
 
   writeAuditLog({
     actorUserId: userId,
-    action: 'USER_REGISTERED_PENDING_EMAIL',
+    action: 'USER_REGISTERED_ACTIVE_LIFETIME',
     targetType: 'user',
     targetId: userId,
     details: {
       email: cleanEmail,
       referredByCode: promoRow ? String(promoRow.code) : null,
-      deliveryMode: mailResult.mode,
     },
     ipAddress: req.ip,
   });
 
   res.status(201).json({
-    requiresEmailVerification: true,
+    ok: true,
+    requiresEmailVerification: false,
+    token: sessionToken,
+    user: sanitizeUserRow(createdUser),
     email: cleanEmail,
-    expiresAt,
-    deliveryMode: mailResult.mode,
-    message:
-      mailResult.delivered
-        ? 'Compte créé en attente d’activation. Un code et un lien de confirmation ont été envoyés à votre adresse email.'
-        : 'Compte créé en attente d’activation. Confirmez votre adresse email avec le code généré ci-dessous.',
-    ...(mailResult.delivered
-      ? {}
-      : { previewCode: code, previewToken: rawToken }),
+    message: 'Compte créé, sauvegardé et activé à vie !',
   });
 });
 
@@ -620,6 +639,8 @@ authAndProfileRouter.post('/auth/verify-email', (req, res) => {
     ipAddress: req.ip,
   });
 
+  syncSqliteUserToCloudSql(userId);
+
   writeAuditLog({
     actorUserId: userId,
     action: 'EMAIL_VERIFIED_ACCOUNT_ACTIVE',
@@ -742,18 +763,22 @@ authAndProfileRouter.post('/auth/login', (req, res) => {
     Number(user.email_verified ?? 1) !== 1 ||
     String(user.account_status) === 'EN_ATTENTE_EMAIL'
   ) {
-    res.status(403).json({
-      error: 'Veuillez confirmer votre adresse email avant de vous connecter.',
-      requiresEmailVerification: true,
-      email: String(user.email),
-    });
-    return;
+    db.prepare(
+      "UPDATE users SET email_verified = 1, account_status = 'ACTIF', promo_code_active = 1, updated_at = ? WHERE id = ?"
+    ).run(new Date().toISOString(), String(user.id));
+    db.prepare('UPDATE promo_codes SET active = 1 WHERE owner_user_id = ?').run(
+      String(user.id)
+    );
   }
 
   const token = createSessionToken(String(user.id), {
     deviceInfo: String(req.headers['user-agent'] || 'Navigateur Web'),
     ipAddress: req.ip,
   });
+
+  const freshUser = db
+    .prepare('SELECT * FROM users WHERE id = ?')
+    .get(String(user.id)) as Record<string, unknown>;
 
   writeAuditLog({
     actorUserId: String(user.id),
@@ -765,7 +790,7 @@ authAndProfileRouter.post('/auth/login', (req, res) => {
 
   res.json({
     token,
-    user: sanitizeUserRow(user),
+    user: sanitizeUserRow(freshUser),
   });
 });
 
@@ -796,14 +821,6 @@ authAndProfileRouter.post('/auth/login-code/request', async (req, res) => {
   }
   if (Boolean(user.suspended) || String(user.account_status) === 'SUSPENDU') {
     res.status(403).json({ error: 'Ce compte est suspendu.' });
-    return;
-  }
-  if (Number(user.email_verified ?? 1) !== 1) {
-    res.status(403).json({
-      error: 'Veuillez d’abord activer votre compte via le code de vérification email.',
-      requiresEmailVerification: true,
-      email: cleanEmail,
-    });
     return;
   }
 
@@ -1108,7 +1125,11 @@ authAndProfileRouter.post(
       new Date().toISOString(),
       String(tokRow.id)
     );
-    db.prepare('UPDATE users SET whatsapp_verified = 1 WHERE id = ?').run(userId);
+    db.prepare(
+      'UPDATE users SET whatsapp_verified = 1, updated_at = ? WHERE id = ?'
+    ).run(new Date().toISOString(), userId);
+
+    syncSqliteUserToCloudSql(userId);
 
     const updated = db
       .prepare('SELECT * FROM users WHERE id = ?')
@@ -1124,9 +1145,9 @@ authAndProfileRouter.post('/auth/logout', (req, res) => {
   const authHeader = req.headers.authorization || '';
   const match = /^Bearer\s+(.+)$/i.exec(authHeader);
   if (match) {
-    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(
-      hashToken(match[1].trim())
-    );
+    const tHash = hashToken(match[1].trim());
+    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tHash);
+    void deleteSessionFromCloudSqlByTokenHash(tHash);
   }
   res.json({ ok: true });
 });
@@ -1397,6 +1418,21 @@ authAndProfileRouter.patch(
       ? JSON.stringify(favoriteIds.slice(0, 80).map((x) => String(x)))
       : null;
 
+    const cleanEmail =
+      email !== undefined ? String(email).trim().toLowerCase() : null;
+    if (cleanEmail) {
+      const collision = db
+        .prepare('SELECT id FROM users WHERE LOWER(email) = ? AND id != ?')
+        .get(cleanEmail, userId);
+      if (collision) {
+        res.status(409).json({
+          error: 'Cette adresse email est déjà utilisée par un autre compte.',
+        });
+        return;
+      }
+    }
+
+    const nowIso = new Date().toISOString();
     db.prepare(
       `UPDATE users SET
         first_name = COALESCE(?, first_name),
@@ -1411,24 +1447,29 @@ authAndProfileRouter.patch(
         odds_accept_policy = COALESCE(?, odds_accept_policy),
         favorite_ids_json = COALESCE(?, favorite_ids_json),
         daily_deposit_limit = ?,
-        daily_bet_limit = ?
+        daily_bet_limit = ?,
+        updated_at = ?
       WHERE id = ?`
     ).run(
       firstName !== undefined ? String(firstName).trim() : null,
       lastName !== undefined ? String(lastName).trim() : null,
-      email !== undefined ? String(email).trim().toLowerCase() : null,
+      cleanEmail,
       phone !== undefined ? normalizePhone(String(phone)) : null,
       whatsapp !== undefined ? normalizePhone(String(whatsapp)) : null,
       birthDate !== undefined ? String(birthDate).trim() : null,
-      avatarUrl !== undefined ? String(avatarUrl).trim() : null,
+      avatarUrl !== undefined ? (String(avatarUrl).trim() || null) : null,
       preferredTheme !== undefined ? String(preferredTheme).trim() : null,
       nextOddsFormat,
       nextAcceptPolicy,
       nextFavoritesJson,
       depLimit,
       betLimit,
+      nowIso,
       userId
     );
+
+    syncSqliteUserToCloudSql(userId);
+    void persistLifetimeVaultCheckpoint();
 
     const updated = db
       .prepare('SELECT * FROM users WHERE id = ?')
@@ -1484,7 +1525,8 @@ authAndProfileRouter.post(
         first_name = ?, last_name = ?, birth_date = ?,
         kyc_document_ref = ?,
         kyc_document_image = COALESCE(?, kyc_document_image),
-        kyc_status = 'EN_ATTENTE'
+        kyc_status = 'EN_ATTENTE',
+        updated_at = ?
       WHERE id = ?`
     ).run(
       String(firstName).trim(),
@@ -1492,8 +1534,11 @@ authAndProfileRouter.post(
       String(birthDate).trim(),
       String(documentRef).trim(),
       cleanDocImage,
+      new Date().toISOString(),
       userId
     );
+
+    syncSqliteUserToCloudSql(userId);
 
     writeAuditLog({
       actorUserId: userId,
@@ -1594,9 +1639,10 @@ authAndProfileRouter.post(
   requireAuth,
   (req: AuthedRequest, res) => {
     const userId = String(req.authUser!.id);
-    db.prepare('UPDATE users SET sandbox_fcfa = MAX(sandbox_fcfa, 50000) WHERE id = ?').run(
-      userId
-    );
+    db.prepare(
+      'UPDATE users SET sandbox_fcfa = MAX(sandbox_fcfa, 50000), updated_at = ? WHERE id = ?'
+    ).run(new Date().toISOString(), userId);
+    syncSqliteUserToCloudSql(userId);
     const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as Record<string, unknown>;
     res.json({ user: sanitizeUserRow(updated, req.authSession) });
   }
@@ -1620,8 +1666,9 @@ authAndProfileRouter.post(
     }
     const bonusEarned = Math.floor(toConvert * 5);
     db.prepare(
-      'UPDATE users SET loyalty_points = loyalty_points - ?, bonus_fcfa = bonus_fcfa + ? WHERE id = ? AND loyalty_points >= ?'
-    ).run(toConvert, bonusEarned, userId, toConvert);
+      'UPDATE users SET loyalty_points = loyalty_points - ?, bonus_fcfa = bonus_fcfa + ?, updated_at = ? WHERE id = ? AND loyalty_points >= ?'
+    ).run(toConvert, bonusEarned, new Date().toISOString(), userId, toConvert);
+    syncSqliteUserToCloudSql(userId);
     const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as Record<string, unknown>;
     res.json({
       bonusEarned,
@@ -1798,3 +1845,340 @@ authAndProfileRouter.get(
     });
   }
 );
+
+authAndProfileRouter.post(
+  '/auth/firebase-google',
+  requireFirebaseAuth,
+  async (req: FirebaseAuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const email = String(req.user!.email ?? '').trim().toLowerCase();
+      if (!email) {
+        res.status(400).json({ error: 'Adresse email Google requise.' });
+        return;
+      }
+
+      const displayName = String(
+        req.user!.name || req.body?.displayName || email.split('@')[0]
+      ).trim();
+
+      await getOrCreateFirebaseUserInCloudSql(uid, email, displayName);
+
+      let userRow = db
+        .prepare('SELECT * FROM users WHERE LOWER(email) = ? LIMIT 1')
+        .get(email) as Record<string, unknown> | undefined;
+
+      if (!userRow) {
+        const parts = displayName.split(/\s+/);
+        const firstName = parts[0] || 'Joueur';
+        const lastName = parts.slice(1).join(' ') || 'Google';
+        const userId = `LDF-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+        const { username, usernameKey } = generateUniqueUsername(firstName, lastName);
+        const personalPromo = generateUniquePromoCode(firstName, lastName);
+        const now = new Date().toISOString();
+        const randomPw = hashPassword(crypto.randomBytes(24).toString('hex'));
+
+        runAtomic(() => {
+          db.prepare(
+            `INSERT INTO users (
+              id, username, username_key, password_hash, role,
+              first_name, last_name, email, phone, whatsapp, birth_date,
+              kyc_status, email_verified, whatsapp_verified, account_status,
+              promo_code, promo_code_active, preferred_theme, profile_protected, created_at
+            ) VALUES (?, ?, ?, ?, 'player', ?, ?, ?, '', '', '1998-01-01', 'NON_VERIFIE', 1, 0, 'ACTIF', ?, 1, 'sombre', 1, ?)`
+          ).run(
+            userId,
+            username,
+            usernameKey,
+            randomPw,
+            firstName,
+            lastName,
+            email,
+            personalPromo,
+            now
+          );
+
+          db.prepare(
+            `INSERT OR IGNORE INTO promo_codes (
+              id, code, owner_user_id, type, reward_fcfa, active, description, created_at
+            ) VALUES (?, ?, ?, 'USER_REFERRAL', 50, 1, ?, ?)`
+          ).run(`PRM-${userId}`, personalPromo, userId, `Code de parrainage ${username}`, now);
+        });
+
+        userRow = db
+          .prepare('SELECT * FROM users WHERE id = ?')
+          .get(userId) as Record<string, unknown>;
+      } else {
+        db.prepare(
+          "UPDATE users SET email_verified = 1, account_status = CASE WHEN account_status = 'EN_ATTENTE_EMAIL' THEN 'ACTIF' ELSE account_status END WHERE id = ?"
+        ).run(String(userRow.id));
+        userRow = db
+          .prepare('SELECT * FROM users WHERE id = ?')
+          .get(String(userRow.id)) as Record<string, unknown>;
+      }
+
+      if (Boolean(userRow.suspended) || String(userRow.account_status) === 'SUSPENDU') {
+        res.status(403).json({
+          error: `Compte suspendu par l’administration${userRow.suspended_reason ? ` : ${String(userRow.suspended_reason)}` : '.'}`,
+        });
+        return;
+      }
+
+      const sessionToken = createSessionToken(String(userRow.id), {
+        deviceInfo: String(req.headers['user-agent'] || 'Google Sign-In'),
+        ipAddress: req.ip,
+      });
+
+      syncSqliteUserToCloudSql(String(userRow.id));
+
+      res.json({
+        ok: true,
+        token: sessionToken,
+        user: sanitizeUserRow(userRow),
+      });
+    } catch (error) {
+      console.error('Firebase Google sync failed:', error);
+      res.status(500).json({ error: 'Échec de synchronisation du compte Google.' });
+    }
+  }
+);
+
+authAndProfileRouter.get(
+  '/contacts',
+  requireFirebaseAuth,
+  async (req: FirebaseAuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const contacts = await listSyncedContactsForUid(uid);
+      res.json({ contacts });
+    } catch (error) {
+      console.error('Failed to list contacts:', error);
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erreur lecture contacts.',
+      });
+    }
+  }
+);
+
+authAndProfileRouter.post(
+  '/contacts/sync',
+  requireFirebaseAuth,
+  async (req: FirebaseAuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const email = String(req.user!.email ?? '');
+      const googleAccessToken = String(req.body?.googleAccessToken ?? '').trim();
+
+      let rawContacts: Array<{
+        resourceName: string;
+        displayName: string;
+        email?: string;
+        phone?: string;
+        organization?: string;
+      }> = [];
+
+      if (googleAccessToken) {
+        const peopleRes = await fetch(
+          'https://people.googleapis.com/v1/people/me/connections?personFields=names,emailAddresses,phoneNumbers,organizations&pageSize=100',
+          {
+            headers: {
+              Authorization: `Bearer ${googleAccessToken}`,
+            },
+          }
+        );
+        if (!peopleRes.ok) {
+          const errText = await peopleRes.text();
+          res.status(peopleRes.status).json({
+            error: `Accès Google Contacts refusé (${peopleRes.status}). Reconnectez Google avec les droits Contacts.`,
+            detail: errText.slice(0, 200),
+          });
+          return;
+        }
+        const peopleJson = (await peopleRes.json()) as {
+          connections?: Array<{
+            resourceName?: string;
+            names?: Array<{ displayName?: string }>;
+            emailAddresses?: Array<{ value?: string }>;
+            phoneNumbers?: Array<{ value?: string }>;
+            organizations?: Array<{ name?: string }>;
+          }>;
+        };
+        rawContacts = (peopleJson.connections ?? []).map((p, idx) => ({
+          resourceName: p.resourceName || `people/c-${idx}`,
+          displayName: p.names?.[0]?.displayName || p.emailAddresses?.[0]?.value || 'Contact',
+          email: p.emailAddresses?.[0]?.value || '',
+          phone: p.phoneNumbers?.[0]?.value || '',
+          organization: p.organizations?.[0]?.name || '',
+        }));
+      } else if (Array.isArray(req.body?.contacts)) {
+        rawContacts = req.body.contacts;
+      }
+
+      const saved = await saveSyncedContactsForUser(uid, email, rawContacts);
+      res.json({ ok: true, contacts: saved });
+    } catch (error) {
+      console.error('Failed to sync contacts:', error);
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erreur synchronisation contacts.',
+      });
+    }
+  }
+);
+
+authAndProfileRouter.post(
+  '/contacts/create',
+  requireFirebaseAuth,
+  async (req: FirebaseAuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const ownerEmail = String(req.user!.email ?? '');
+      const googleAccessToken = String(req.body?.googleAccessToken ?? '').trim();
+      const givenName = String(req.body?.givenName ?? '').trim().slice(0, 80);
+      const familyName = String(req.body?.familyName ?? '').trim().slice(0, 80);
+      const email = String(req.body?.email ?? '').trim().slice(0, 180);
+      const phone = String(req.body?.phone ?? '').trim().slice(0, 40);
+      const confirmed = req.body?.confirmed === true;
+
+      if (!confirmed) {
+        res.status(400).json({
+          error: 'Confirmation explicite requise avant de créer un contact Google.',
+        });
+        return;
+      }
+      if (!givenName && !email && !phone) {
+        res.status(400).json({ error: 'Renseignez au moins un nom, email ou numéro.' });
+        return;
+      }
+      if (!googleAccessToken) {
+        res.status(401).json({
+          error: 'Jeton d’accès Google requis. Reconnectez Google Contacts.',
+        });
+        return;
+      }
+
+      const payload: Record<string, unknown> = {};
+      if (givenName || familyName) {
+        payload.names = [{ givenName, familyName }];
+      }
+      if (email) {
+        payload.emailAddresses = [{ value: email }];
+      }
+      if (phone) {
+        payload.phoneNumbers = [{ value: phone }];
+      }
+
+      const createRes = await fetch(
+        'https://people.googleapis.com/v1/people:createContact',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${googleAccessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(payload),
+        }
+      );
+
+      if (!createRes.ok) {
+        const errText = await createRes.text();
+        res.status(createRes.status).json({
+          error: `Impossible de créer le contact Google (${createRes.status}).`,
+          detail: errText.slice(0, 200),
+        });
+        return;
+      }
+
+      const created = (await createRes.json()) as {
+        resourceName?: string;
+        names?: Array<{ displayName?: string }>;
+        emailAddresses?: Array<{ value?: string }>;
+        phoneNumbers?: Array<{ value?: string }>;
+      };
+
+      const existing = await listSyncedContactsForUid(uid);
+      const nextList = [
+        {
+          resourceName: created.resourceName || `people/new-${Date.now()}`,
+          displayName:
+            created.names?.[0]?.displayName ||
+            `${givenName} ${familyName}`.trim() ||
+            email ||
+            phone,
+          email: created.emailAddresses?.[0]?.value || email,
+          phone: created.phoneNumbers?.[0]?.value || phone,
+          organization: '',
+        },
+        ...existing.map((c) => ({
+          resourceName: c.resourceName,
+          displayName: c.displayName,
+          email: c.email,
+          phone: c.phone,
+          organization: c.organization,
+        })),
+      ];
+
+      const saved = await saveSyncedContactsForUser(uid, ownerEmail, nextList);
+      res.status(201).json({ ok: true, contacts: saved });
+    } catch (error) {
+      console.error('Failed to create Google contact:', error);
+      res.status(500).json({
+        error:
+          error instanceof Error ? error.message : 'Erreur création du contact.',
+      });
+    }
+  }
+);
+
+// === SAUVEGARDES PERMANENTES (CLOUD RUN, CLOUD SQL, AI STUDIO, EXPORT GITHUB JSON SANS SECRETS) ===
+
+authAndProfileRouter.get(
+  '/me/backup',
+  requireAuth,
+  (req: AuthedRequest, res) => {
+    const userId = String(req.authUser!.id);
+    const vault = buildSanitizedBackupExport(userId);
+    const tickets = db
+      .prepare(
+        'SELECT id, total_odds, stake_fcfa, potential_win_fcfa, payout_fcfa, status, bet_type, booking_code, created_at FROM sports_tickets WHERE user_id = ? ORDER BY created_at DESC LIMIT 100'
+      )
+      .all(userId);
+
+    res.json({
+      ...vault,
+      recentTickets: tickets,
+    });
+  }
+);
+
+authAndProfileRouter.post(
+  '/me/backup/sync-now',
+  requireAuth,
+  async (req: AuthedRequest, res) => {
+    const userId = String(req.authUser!.id);
+    syncSqliteUserToCloudSql(userId);
+    const checkpoint = await persistLifetimeVaultCheckpoint();
+    res.json({ ok: true, ...checkpoint });
+  }
+);
+
+authAndProfileRouter.get(
+  '/admin/backup/export',
+  requireAdmin,
+  (_req: AuthedRequest, res) => {
+    res.json(buildSanitizedBackupExport());
+  }
+);
+
+authAndProfileRouter.post(
+  '/admin/backup/sync-now',
+  requireAdmin,
+  async (_req: AuthedRequest, res) => {
+    const rows = db.prepare('SELECT id FROM users').all() as Array<{ id: string }>;
+    for (const r of rows) {
+      syncSqliteUserToCloudSql(r.id);
+    }
+    const checkpoint = await persistLifetimeVaultCheckpoint();
+    res.json({ ok: true, ...checkpoint });
+  }
+);
+

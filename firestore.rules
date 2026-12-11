@@ -1,0 +1,229 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        (
+          request.auth.token.email == 'lamamouet@gmail.com' &&
+          request.auth.token.email_verified == true
+        ) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidTheme(theme) {
+      return theme is string &&
+        theme.size() >= 1 &&
+        theme.size() <= 32 &&
+        theme in ['classique', 'sombre', 'savane', 'tropical', 'neon', 'canari', 'champion', 'royal'];
+    }
+
+    function isValidPublicProfile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'username', 'preferredTheme', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'username', 'preferredTheme', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string &&
+        data.ownerId == userId &&
+        (data.ownerId == request.auth.uid || isAdmin()) &&
+        data.username is string &&
+        data.username.size() >= 1 &&
+        data.username.size() <= 60 &&
+        isValidTheme(data.preferredTheme) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPrivateProfile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'email', 'phone', 'profileProtected', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'email', 'phone', 'profileProtected', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string &&
+        data.ownerId == userId &&
+        (data.ownerId == request.auth.uid || isAdmin()) &&
+        data.email is string &&
+        data.email.size() <= 180 &&
+        data.phone is string &&
+        data.phone.size() <= 40 &&
+        data.profileProtected is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSyncedContact(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'resourceName',
+          'displayName',
+          'email',
+          'phone',
+          'organization',
+          'invited',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'resourceName',
+          'displayName',
+          'email',
+          'phone',
+          'organization',
+          'invited',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerId is string &&
+        data.ownerId == userId &&
+        (data.ownerId == request.auth.uid || isAdmin()) &&
+        data.resourceName is string &&
+        data.resourceName.size() >= 1 &&
+        data.resourceName.size() <= 180 &&
+        data.displayName is string &&
+        data.displayName.size() >= 1 &&
+        data.displayName.size() <= 180 &&
+        data.email is string &&
+        data.email.size() <= 180 &&
+        data.phone is string &&
+        data.phone.size() <= 60 &&
+        data.organization is string &&
+        data.organization.size() <= 180 &&
+        data.invited is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /test/{docId} {
+      allow get: if isValidId(docId) && docId == 'connection';
+      allow list, create, update, delete: if false;
+    }
+
+    match /admins/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+
+    match /users/{userId}/public/{docId} {
+      allow get: if isSignedIn() && isValidId(userId) && isValidId(docId);
+      allow list: if isSignedIn() && isValidId(userId) && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() &&
+        isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidId(docId) &&
+        docId == 'info' &&
+        (isOwner(userId) || isAdmin()) &&
+        isValidPublicProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() &&
+        isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidId(docId) &&
+        docId == 'info' &&
+        isValidPublicProfile(incoming(), userId) && (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            incoming().ownerId == existing().ownerId &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['username', 'preferredTheme', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(userId) && isValidId(docId);
+    }
+
+    match /users/{userId}/private/{docId} {
+      allow get: if isSignedIn() && isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && isValidId(userId) && ((resource.data.ownerId == request.auth.uid && isOwner(userId)) || isAdmin());
+      allow create: if isSignedIn() &&
+        isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidId(docId) &&
+        docId == 'profile' &&
+        (isOwner(userId) || isAdmin()) &&
+        isValidPrivateProfile(incoming(), userId) &&
+        incoming().profileProtected == true &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() &&
+        isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidId(docId) &&
+        docId == 'profile' &&
+        isValidPrivateProfile(incoming(), userId) && (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            incoming().ownerId == existing().ownerId &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().profileProtected == true &&
+            incoming().updatedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['email', 'phone', 'profileProtected', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /users/{userId}/contacts/{contactId} {
+      allow get: if isSignedIn() && isValidId(userId) && isValidId(contactId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && isValidId(userId) && ((resource.data.ownerId == request.auth.uid && isOwner(userId)) || isAdmin());
+      allow create: if isSignedIn() &&
+        isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidId(contactId) &&
+        (isOwner(userId) || isAdmin()) &&
+        isValidSyncedContact(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() &&
+        isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidId(contactId) &&
+        isValidSyncedContact(incoming(), userId) && (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            incoming().ownerId == existing().ownerId &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'resourceName',
+              'displayName',
+              'email',
+              'phone',
+              'organization',
+              'invited',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isSignedIn() && isVerifiedUser() && isValidId(userId) && isValidId(contactId) && (isOwner(userId) || isAdmin());
+    }
+  }
+}

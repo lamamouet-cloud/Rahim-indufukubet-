@@ -1,5 +1,6 @@
 import { db } from '../db.ts';
 import { getUserDailyTotals } from '../security.ts';
+import { syncSqliteUserToCloudSql } from './accountRestore.ts';
 
 export interface ServerFinancialConfig {
   minBetFcfa: number;
@@ -162,8 +163,8 @@ export function applyLedgerMovement(params: {
   }
 
   db.prepare(
-    'UPDATE users SET available_fcfa = ?, locked_fcfa = ? WHERE id = ?'
-  ).run(nextAvailable, nextLocked, params.userId);
+    'UPDATE users SET available_fcfa = ?, locked_fcfa = ?, updated_at = ? WHERE id = ?'
+  ).run(nextAvailable, nextLocked, new Date().toISOString(), params.userId);
 
   const entryId = `led-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   db.prepare(
@@ -184,6 +185,8 @@ export function applyLedgerMovement(params: {
     JSON.stringify(params.metadata ?? {}),
     new Date().toISOString()
   );
+
+  queueMicrotask(() => syncSqliteUserToCloudSql(params.userId));
 
   return {
     availableAfter: nextAvailable,
@@ -231,8 +234,8 @@ export function applyPlayWalletDeduction(params: {
   const nextLocked = lockedBefore + lockedDelta;
 
   db.prepare(
-    'UPDATE users SET available_fcfa = ?, play_only_fcfa = ?, locked_fcfa = ? WHERE id = ?'
-  ).run(nextAvailable, nextPlayOnly, nextLocked, params.userId);
+    'UPDATE users SET available_fcfa = ?, play_only_fcfa = ?, locked_fcfa = ?, updated_at = ? WHERE id = ?'
+  ).run(nextAvailable, nextPlayOnly, nextLocked, new Date().toISOString(), params.userId);
 
   const entryId = `led-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   db.prepare(
@@ -258,6 +261,8 @@ export function applyPlayWalletDeduction(params: {
     }),
     new Date().toISOString()
   );
+
+  queueMicrotask(() => syncSqliteUserToCloudSql(params.userId));
 
   return { playOnlyUsed, availableUsed };
 }
@@ -296,8 +301,8 @@ export function applyPlayWalletRefund(params: {
   const nextLocked = Math.max(0, lockedBefore - unlock);
 
   db.prepare(
-    'UPDATE users SET available_fcfa = ?, play_only_fcfa = ?, locked_fcfa = ? WHERE id = ?'
-  ).run(nextAvail, nextPlayOnly, nextLocked, params.userId);
+    'UPDATE users SET available_fcfa = ?, play_only_fcfa = ?, locked_fcfa = ?, updated_at = ? WHERE id = ?'
+  ).run(nextAvail, nextPlayOnly, nextLocked, new Date().toISOString(), params.userId);
 
   const entryId = `led-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   db.prepare(
@@ -322,6 +327,8 @@ export function applyPlayWalletRefund(params: {
     }),
     new Date().toISOString()
   );
+
+  queueMicrotask(() => syncSqliteUserToCloudSql(params.userId));
 }
 
 /**
@@ -345,7 +352,11 @@ export function applyPlayOnlyDirectMovement(params: {
     throw new Error('Solde jeu uniquement insuffisant pour ce débit.');
   }
 
-  db.prepare('UPDATE users SET play_only_fcfa = ? WHERE id = ?').run(next, params.userId);
+  db.prepare('UPDATE users SET play_only_fcfa = ?, updated_at = ? WHERE id = ?').run(
+    next,
+    new Date().toISOString(),
+    params.userId
+  );
 
   const entryId = `led-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   db.prepare(
@@ -366,6 +377,8 @@ export function applyPlayOnlyDirectMovement(params: {
     JSON.stringify({ walletType: 'PLAY_ONLY', ...(params.metadata ?? {}) }),
     new Date().toISOString()
   );
+
+  queueMicrotask(() => syncSqliteUserToCloudSql(params.userId));
 
   return { playOnlyAfter: next };
 }
@@ -501,9 +514,10 @@ export function applyBonusMovement(params: {
       bonus_fcfa = ?,
       bonus_pending_fcfa = ?,
       bonus_validated_fcfa = ?,
-      bonus_paid_fcfa = ?
+      bonus_paid_fcfa = ?,
+      updated_at = ?
      WHERE id = ?`
-  ).run(nextBonus, nextPending, nextValidated, nextPaid, params.userId);
+  ).run(nextBonus, nextPending, nextValidated, nextPaid, new Date().toISOString(), params.userId);
 
   const entryId = `led-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   db.prepare(
@@ -522,6 +536,8 @@ export function applyBonusMovement(params: {
     JSON.stringify({ walletType: 'BONUS', ...(params.metadata ?? {}) }),
     new Date().toISOString()
   );
+
+  queueMicrotask(() => syncSqliteUserToCloudSql(params.userId));
 
   return { bonusAfter: nextBonus };
 }

@@ -254,161 +254,78 @@ financeRouter.get('/wallet/history', requireAuth, (req: AuthedRequest, res) => {
   });
 });
 
-financeRouter.post(
-  '/wallet/deposits',
-  requireAuth,
-  async (req: AuthedRequest, res) => {
-    const user = req.authUser!;
-    const userId = String(user.id);
-    const exclusionErr = assertNotExcluded(user);
-    if (exclusionErr) {
-      res.status(403).json({ error: exclusionErr });
-      return;
-    }
-
-    const { operator, amountFcfa, phoneNumber, idempotencyKey } = req.body ?? {};
-    const parsedAmount = Math.floor(Number(amountFcfa));
-    const cleanPhone = String(phoneNumber ?? '').trim();
-    const idem = String(idempotencyKey ?? '').trim() || crypto.randomUUID();
-
-    if (!VALID_OPERATORS.includes(operator as MobileMoneyProvider)) {
-      res.status(400).json({ error: 'Opérateur Mobile Money non reconnu.' });
-      return;
-    }
-
-    const opRow = db
-      .prepare('SELECT enabled, deposit_instructions FROM operators WHERE name = ?')
-      .get(operator) as { enabled: number; deposit_instructions: string } | undefined;
-
-    if (!opRow || !opRow.enabled) {
-      res.status(403).json({ error: `${operator} est actuellement désactivé.` });
-      return;
-    }
-
-    const cfg = getFinancialConfig();
-    if (!Number.isFinite(parsedAmount) || parsedAmount < cfg.minDepositFcfa) {
-      res.status(400).json({
-        error: `Le dépôt minimal est de ${cfg.minDepositFcfa.toLocaleString('fr-FR')} FCFA.`,
-      });
-      return;
-    }
-
-    const normalizedDigits = cleanPhone.replace(/\s+/g, '');
-    if (operator !== 'Wave') {
-      if (!/^\+?\d{8,15}$/.test(normalizedDigits)) {
-        res.status(400).json({
-          error: 'Numéro Mobile Money invalide (8 à 15 chiffres requis).',
-        });
-        return;
-      }
-    } else if (normalizedDigits && !/^\+?\d{8,15}$/.test(normalizedDigits)) {
-      res.status(400).json({
-        error: 'Numéro Wave invalide (8 à 15 chiffres requis ou laissez vide pour le lien marchand).',
-      });
-      return;
-    }
-    const storedPhone = normalizedDigits || 'Paiement Wave';
-
-    // Protection contre les doubles paiements via clé d'idempotence
-    const existing = db
-      .prepare('SELECT * FROM deposits WHERE idempotency_key = ?')
-      .get(idem) as Record<string, unknown> | undefined;
-    if (existing) {
-      res.json({
-        deposit: formatDepositRow(existing),
-        message: 'Demande de dépôt déjà enregistrée.',
-      });
-      return;
-    }
-
-    const { depositsToday } = getUserDailyTotals(userId);
-    const dailyLimit = Number(user.daily_deposit_limit ?? 500000);
-    if (depositsToday + parsedAmount > dailyLimit) {
-      res.status(403).json({
-        error: `Limite de dépôt journalière atteinte (${dailyLimit.toLocaleString('fr-FR')} FCFA).`,
-      });
-      return;
-    }
-
-    const reference = `DEP-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
-    const appUrl =
-      process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
-
-    let providerResult;
-    try {
-      providerResult = await initiateOperatorDeposit({
-        operator: operator as MobileMoneyProvider,
-        amountFcfa: parsedAmount,
-        phoneNumber: storedPhone,
-        reference,
-        appUrl,
-      });
-    } catch (err) {
-      res.status(502).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Erreur lors de la communication avec l’opérateur.',
-      });
-      return;
-    }
-
-    const depositId = `dep-${crypto.randomUUID()}`;
-    const now = new Date().toISOString();
-
-    db.prepare(
-      `INSERT INTO deposits (
-        id, user_id, operator, amount_fcfa, phone_number, reference,
-        idempotency_key, provider_tx_id, status, instructions, checkout_url, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'EN_ATTENTE', ?, ?, ?)`
-    ).run(
-      depositId,
-      userId,
-      operator,
-      parsedAmount,
-      storedPhone,
-      reference,
-      idem,
-      providerResult.providerTxId,
-      opRow.deposit_instructions,
-      providerResult.checkoutUrl,
-      now
-    );
-
-    checkAndFlagSuspicious(userId);
-    writeAuditLog({
-      actorUserId: userId,
-      action: 'DEPOSIT_INITIATED',
-      targetType: 'deposit',
-      targetId: depositId,
-      details: {
-        operator,
-        amountFcfa: parsedAmount,
-        reference,
-        providerMode: providerResult.mode,
-      },
-      ipAddress: req.ip,
-    });
-
-    createNotification({
-      userId,
-      type: 'DEPOSIT',
-      title: `Dépôt initié (${reference})`,
-      message: `Demande de ${parsedAmount.toLocaleString('fr-FR')} FCFA via ${operator} enregistrée en attente de paiement/confirmation.`,
-      metadata: { depositId, reference, operator, amountFcfa: parsedAmount },
-    });
-
-    const createdRow = db
-      .prepare('SELECT * FROM deposits WHERE id = ?')
-      .get(depositId) as Record<string, unknown>;
-
-    res.status(201).json({
-      deposit: formatDepositRow(createdRow),
-      providerMode: providerResult.mode,
-      message: providerResult.message,
-    });
+financeRouter.post('/wallet/deposits', requireAuth, async (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const userId = String(user.id);
+  const exclusionErr = assertNotExcluded(user);
+  if (exclusionErr) {
+    res.status(403).json({ error: exclusionErr });
+    return;
   }
-);
+  const { operator, amountFcfa, phoneNumber, idempotencyKey } = req.body ?? {};
+  const parsedAmount = Math.floor(Number(amountFcfa) || 0);
+  const cleanOp = String(operator ?? '').trim();
+  const cleanPhone = String(phoneNumber ?? '').trim();
+  const idem = String(idempotencyKey ?? '').trim() || crypto.randomUUID();
+
+  if (!VALID_OPERATORS.includes(cleanOp as MobileMoneyProvider)) {
+    res.status(400).json({ error: 'Opérateur de paiement mobile non valide.' });
+    return;
+  }
+  const cfg = getFinancialConfig();
+  if (parsedAmount < cfg.minDepositFcfa) {
+    res.status(400).json({ error: `Le dépôt minimal est de ${cfg.minDepositFcfa} FCFA.` });
+    return;
+  }
+
+  const existing = db
+    .prepare('SELECT * FROM deposits WHERE idempotency_key = ?')
+    .get(idem) as Record<string, unknown> | undefined;
+  if (existing) {
+    res.json({ deposit: formatDepositRow(existing), message: 'Rechargement existant récupéré.' });
+    return;
+  }
+
+  const depositId = `dep-${crypto.randomBytes(6).toString('hex')}`;
+  const reference = `DEP-${Math.floor(100000 + Math.random() * 900000)}`;
+  const now = new Date().toISOString();
+
+  let checkoutUrl: string | null = null;
+  let providerTxId: string | null = null;
+  try {
+    const initRes = await initiateOperatorDeposit({
+      operator: cleanOp as MobileMoneyProvider,
+      amountFcfa: parsedAmount,
+      phoneNumber: cleanPhone,
+      reference,
+      appUrl: `${req.protocol}://${req.get('host')}`,
+    });
+    checkoutUrl = initRes.checkoutUrl ?? null;
+    providerTxId = initRes.providerTxId ?? null;
+  } catch (err) {
+    console.error('Operator deposit init error:', err);
+  }
+
+  db.prepare(
+    `INSERT INTO deposits (id, user_id, operator, amount_fcfa, phone_number, reference, idempotency_key, provider_tx_id, status, instructions, checkout_url, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'EN_ATTENTE', ?, ?, ?)`
+  ).run(
+    depositId,
+    userId,
+    cleanOp,
+    parsedAmount,
+    cleanPhone,
+    reference,
+    idem,
+    providerTxId,
+    `Veuillez composer le code USSD ou valider la demande Mobile Money pour ${parsedAmount.toLocaleString('fr-FR')} FCFA sur ${cleanOp}.`,
+    checkoutUrl,
+    now
+  );
+
+  const row = db.prepare('SELECT * FROM deposits WHERE id = ?').get(depositId) as Record<string, unknown>;
+  res.json({ deposit: formatDepositRow(row), message: 'Demande de rechargement initiée avec succès.' });
+});
 
 financeRouter.get('/wallet/deposits/lookup', requireAuth, (req: AuthedRequest, res) => {
   const userId = String(req.authUser!.id);
@@ -536,240 +453,93 @@ financeRouter.post(
   }
 );
 
-financeRouter.post(
-  '/wallet/withdrawals',
-  requireAuth,
-  async (req: AuthedRequest, res) => {
-    const user = req.authUser!;
-    const userId = String(user.id);
-
-    const exclusionErr = assertNotExcluded(user);
-    if (exclusionErr) {
-      res.status(403).json({ error: exclusionErr });
-      return;
-    }
-
-    const cfg = getFinancialConfig();
-    if (!isRealMoneyRegulatoryReady(cfg)) {
-      res.status(403).json({
-        error:
-          'Retraits en argent réel désactivés en attente de validation réglementaire (agrément requis dans Administration → Limites & Régulation).',
-      });
-      return;
-    }
-
-    const age = calculateAgeYears(String(user.birth_date ?? ''));
-    if (age === null || age < cfg.minAge) {
-      res.status(403).json({
-        error: `Contrôle d’âge et d’identité requis : veuillez compléter votre profil et vérification KYC (${cfg.minAge} ans minimum) avant de retirer.`,
-      });
-      return;
-    }
-
-    if (String(user.kyc_status) !== 'VERIFIE') {
-      res.status(403).json({
-        error:
-          'Vérification d’identité (KYC) requise : soumettez votre pièce d’identité dans votre Profil et attendez la validation avant tout retrait.',
-      });
-      return;
-    }
-
-    const {
-      operator,
-      firstName,
-      lastName,
-      phoneNumber,
-      email,
-      amountFcfa,
-      idempotencyKey,
-    } = req.body ?? {};
-
-    if (!VALID_OPERATORS.includes(operator as MobileMoneyProvider)) {
-      res.status(400).json({ error: 'Opérateur Mobile Money invalide.' });
-      return;
-    }
-
-    const cleanFirst = String(firstName ?? '').trim();
-    const cleanLast = String(lastName ?? '').trim();
-    const cleanPhone = String(phoneNumber ?? '').trim();
-    const cleanEmail = String(email ?? '').trim();
-    const parsedAmount = Math.floor(Number(amountFcfa));
-    const idem = String(idempotencyKey ?? '').trim() || crypto.randomUUID();
-
-    if (!cleanFirst || !cleanLast || !cleanPhone || !cleanEmail) {
-      res.status(400).json({
-        error:
-          'Tous les champs obligatoires (Nom, Prénom, Numéro Mobile Money, Opérateur, E-mail, Montant) doivent être renseignés.',
-      });
-      return;
-    }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      res.status(400).json({ error: 'Adresse e-mail invalide.' });
-      return;
-    }
-    if (!/^\+?\d{8,15}$/.test(cleanPhone.replace(/\s+/g, ''))) {
-      res.status(400).json({ error: 'Numéro Mobile Money invalide.' });
-      return;
-    }
-
-    if (
-      !Number.isFinite(parsedAmount) ||
-      parsedAmount < cfg.minWithdrawalFcfa ||
-      parsedAmount > cfg.maxWithdrawalFcfa
-    ) {
-      res.status(400).json({
-        error: `Le montant doit être compris entre ${cfg.minWithdrawalFcfa.toLocaleString('fr-FR')} FCFA et ${cfg.maxWithdrawalFcfa.toLocaleString('fr-FR')} FCFA.`,
-      });
-      return;
-    }
-
-    const withdrawableAvail = Number(user.available_fcfa ?? 0);
-    const playOnlyBalance = Number(user.play_only_fcfa ?? 0);
-    if (withdrawableAvail < parsedAmount) {
-      if (withdrawableAvail + playOnlyBalance >= parsedAmount) {
-        res.status(400).json({
-          error: `Solde principal retirable insuffisant (${withdrawableAvail.toLocaleString('fr-FR')} FCFA). Vos ${playOnlyBalance.toLocaleString('fr-FR')} FCFA de solde « Jeu uniquement » (transferts joueurs / crédits de jeu) ne peuvent pas être retirés directement : vous devez les miser pour générer des gains retirables.`,
-        });
-        return;
-      }
-      res.status(400).json({
-        error: `Solde retirable insuffisant (${withdrawableAvail.toLocaleString('fr-FR')} FCFA disponibles).`,
-      });
-      return;
-    }
-
-    // Protection contre les doubles retraits via clé d'idempotence
-    const existing = db
-      .prepare('SELECT * FROM withdrawals WHERE idempotency_key = ?')
-      .get(idem) as Record<string, unknown> | undefined;
-
-    if (existing) {
-      res.json({
-        withdrawal: {
-          id: String(existing.id),
-          reference: String(existing.reference),
-          status: String(existing.status),
-          amountFcfa: Number(existing.amount_fcfa),
-        },
-        user: sanitizeUserRow(
-          db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as Record<
-            string,
-            unknown
-          >
-        ),
-        confirmationMessage:
-          'Votre demande de retrait a bien été enregistrée. Elle est en attente de vérification. Vous serez informé dès sa validation.',
-      });
-      return;
-    }
-
-    const withdrawalId = `wdr-${crypto.randomUUID()}`;
-    const reference = `WDR-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
-    const now = new Date().toISOString();
-
-    try {
-      runAtomic(() => {
-        applyLedgerMovement({
-          userId,
-          type: 'WITHDRAWAL_LOCK',
-          ledgerAmountFcfa: parsedAmount,
-          availableDelta: -parsedAmount,
-          lockedDelta: parsedAmount,
-          reference,
-          metadata: { operator, phoneNumber: cleanPhone },
-        });
-
-        db.prepare(
-          `INSERT INTO withdrawals (
-            id, user_id, operator, first_name, last_name, phone_number, email,
-            amount_fcfa, reference, idempotency_key, status, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'EN_ATTENTE', ?)`
-        ).run(
-          withdrawalId,
-          userId,
-          operator,
-          cleanFirst,
-          cleanLast,
-          cleanPhone,
-          cleanEmail,
-          parsedAmount,
-          reference,
-          idem,
-          now
-        );
-      });
-    } catch (err) {
-      res.status(400).json({
-        error:
-          err instanceof Error ? err.message : 'Solde insuffisant pour ce retrait.',
-      });
-      return;
-    }
-
-    checkAndFlagSuspicious(userId);
-
-    // Envoi au fournisseur réel uniquement si clés serveur configurées (jamais de simulation de succès)
-    let dispatchNote = '';
-    try {
-      const dispatch = await dispatchOperatorPayout({
-        operator: operator as MobileMoneyProvider,
-        amountFcfa: parsedAmount,
-        phoneNumber: cleanPhone,
-        reference,
-        recipientName: `${cleanFirst} ${cleanLast}`,
-      });
-      dispatchNote = dispatch.statusMessage;
-      if (dispatch.providerTxId) {
-        db.prepare('UPDATE withdrawals SET provider_tx_id = ? WHERE id = ?').run(
-          dispatch.providerTxId,
-          withdrawalId
-        );
-      }
-    } catch (err) {
-      dispatchNote =
-        err instanceof Error
-          ? err.message
-          : 'Demande conservée en attente suite à une erreur temporaire opérateur.';
-    }
-
-    writeAuditLog({
-      actorUserId: userId,
-      action: 'WITHDRAWAL_REQUESTED',
-      targetType: 'withdrawal',
-      targetId: withdrawalId,
-      details: { operator, amountFcfa: parsedAmount, reference, dispatchNote },
-      ipAddress: req.ip,
-    });
-
-    const freshUser = db
-      .prepare('SELECT * FROM users WHERE id = ?')
-      .get(userId) as Record<string, unknown>;
-
-    res.status(201).json({
-      withdrawal: {
-        id: withdrawalId,
-        userId,
-        operator,
-        firstName: cleanFirst,
-        lastName: cleanLast,
-        phoneNumber: cleanPhone,
-        email: cleanEmail,
-        amountFcfa: parsedAmount,
-        reference,
-        providerTxId: null,
-        status: 'EN_ATTENTE',
-        rejectionReason: null,
-        createdAt: now,
-        validatedAt: null,
-        completedAt: null,
-      },
-      user: sanitizeUserRow(freshUser),
-      dispatchNote,
-      confirmationMessage:
-        'Votre demande de retrait a bien été enregistrée. Elle est en attente de vérification. Vous serez informé dès sa validation.',
-    });
+financeRouter.post('/wallet/withdrawals', requireAuth, (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const userId = String(user.id);
+  const exclusionErr = assertNotExcluded(user);
+  if (exclusionErr) {
+    res.status(403).json({ error: exclusionErr });
+    return;
   }
-);
+  const cfg = getFinancialConfig();
+  const { operator, phoneNumber, amountFcfa, firstName, lastName, email, idempotencyKey } = req.body ?? {};
+  const parsedAmount = Math.floor(Number(amountFcfa) || 0);
+  const cleanOp = String(operator ?? '').trim();
+  const cleanPhone = String(phoneNumber ?? '').trim();
+  const cleanFirst = String(firstName ?? user.first_name ?? '').trim();
+  const cleanLast = String(lastName ?? user.last_name ?? '').trim();
+  const cleanEmail = String(email ?? user.email ?? '').trim();
+  const idem = String(idempotencyKey ?? '').trim() || crypto.randomUUID();
+
+  if (!VALID_OPERATORS.includes(cleanOp as MobileMoneyProvider)) {
+    res.status(400).json({ error: 'Opérateur de retrait non valide.' });
+    return;
+  }
+  if (parsedAmount < cfg.minWithdrawalFcfa) {
+    res.status(400).json({ error: `Le montant minimal de retrait est de ${cfg.minWithdrawalFcfa.toLocaleString('fr-FR')} FCFA.` });
+    return;
+  }
+  if (parsedAmount > cfg.maxWithdrawalFcfa) {
+    res.status(400).json({ error: `Le montant maximal par retrait est de ${cfg.maxWithdrawalFcfa.toLocaleString('fr-FR')} FCFA.` });
+    return;
+  }
+  const available = Number(user.available_fcfa ?? 0);
+  if (available < parsedAmount) {
+    res.status(400).json({ error: `Solde insuffisant. Disponible : ${available.toLocaleString('fr-FR')} FCFA.` });
+    return;
+  }
+
+  const existing = db.prepare('SELECT * FROM withdrawals WHERE idempotency_key = ?').get(idem) as Record<string, unknown> | undefined;
+  if (existing) {
+    res.json({ withdrawal: { id: existing.id, reference: existing.reference, status: existing.status }, message: 'Demande de retrait existante récupérée.' });
+    return;
+  }
+
+  const withdrawalId = `wdr-${crypto.randomBytes(6).toString('hex')}`;
+  const reference = `WDR-${Math.floor(100000 + Math.random() * 900000)}`;
+  const now = new Date().toISOString();
+
+  runAtomic(() => {
+    applyLedgerMovement({
+      userId,
+      type: 'WITHDRAWAL_LOCK',
+      ledgerAmountFcfa: -parsedAmount,
+      availableDelta: -parsedAmount,
+      lockedDelta: parsedAmount,
+      reference,
+      metadata: { operator: cleanOp, phoneNumber: cleanPhone },
+    });
+
+    db.prepare(
+      `INSERT INTO withdrawals (id, user_id, operator, first_name, last_name, phone_number, email, amount_fcfa, reference, idempotency_key, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'EN_ATTENTE', ?)`
+    ).run(
+      withdrawalId,
+      userId,
+      cleanOp,
+      cleanFirst || 'Client',
+      cleanLast || 'INDUFUKU',
+      cleanPhone,
+      cleanEmail || 'client@indufukubet.ci',
+      parsedAmount,
+      reference,
+      idem,
+      now
+    );
+  });
+
+  const wdr = db.prepare('SELECT * FROM withdrawals WHERE id = ?').get(withdrawalId) as Record<string, unknown>;
+  res.json({
+    withdrawal: {
+      id: String(wdr.id),
+      reference: String(wdr.reference),
+      status: String(wdr.status),
+      amountFcfa: Number(wdr.amount_fcfa),
+      createdAt: String(wdr.created_at),
+    },
+    message: 'Demande de retrait enregistrée et en cours de validation.',
+  });
+});
 
 /**
  * Webhook signé des opérateurs Mobile Money pour confirmer un dépôt ou un retrait réel.

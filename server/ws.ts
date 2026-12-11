@@ -5,6 +5,7 @@ import { getUserByToken } from './security.ts';
 interface ConnectedSocketMeta {
   userId: string;
   username: string;
+  role: string;
   avatarUrl: string | null;
   connectedAt: string;
 }
@@ -14,11 +15,12 @@ const userMetaMap = new Map<string, ConnectedSocketMeta>();
 
 export function getOnlineUsersSummary(): {
   count: number;
-  users: Array<{ userId: string; username: string; avatarUrl: string | null }>;
+  users: Array<{ userId: string; username: string; role: string; avatarUrl: string | null }>;
 } {
   const list = Array.from(userMetaMap.values()).map((u) => ({
     userId: u.userId,
     username: u.username,
+    role: u.role,
     avatarUrl: u.avatarUrl,
   }));
   return { count: list.length, users: list };
@@ -68,6 +70,7 @@ export function initWebSocketServer(server: HttpServer): void {
     userMetaMap.set(userId, {
       userId,
       username: String(user.username),
+      role: String(user.role || 'player'),
       avatarUrl: user.avatar_url ? String(user.avatar_url) : null,
       connectedAt: new Date().toISOString(),
     });
