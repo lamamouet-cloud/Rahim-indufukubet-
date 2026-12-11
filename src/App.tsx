@@ -1,10 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { AdminDashboard } from './components/AdminDashboard';
 import { AiAssistantDrawer } from './components/AiAssistantDrawer';
-import { ArcadeHub } from './components/ArcadeHub';
 import { AuthScreen } from './components/AuthScreen';
 import { CasinoHub } from './components/CasinoHub';
-import { CommunityHub } from './components/CommunityHub';
 import { ConfettiCanvas } from './components/ConfettiCanvas';
 import { CouponPanel } from './components/CouponPanel';
 import { DuelArena } from './components/DuelArena';
@@ -733,33 +731,6 @@ export default function App() {
               void loadWalletAndSocial();
             }}
             onOpenRecharge={() => setRechargeOpen(true)}
-          />
-        )}
-
-        {screen === 'ARCADE' && (
-          <ArcadeHub
-            user={user}
-            theme={theme}
-            onUserUpdated={(u) => {
-              setUser(u);
-              void loadWalletAndSocial();
-            }}
-            onOpenDeposit={() => setRechargeOpen(true)}
-          />
-        )}
-
-        {screen === 'COMMUNITY' && (
-          <CommunityHub
-            theme={theme}
-            user={user}
-            onUserUpdated={(u) => {
-              setUser(u);
-              void loadWalletAndSocial();
-            }}
-            onLoadSelectionsToSlip={(selections) => {
-              handleLoadSelections(selections);
-              setScreen('SPORTS');
-            }}
           />
         )}
 

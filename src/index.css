@@ -21,19 +21,11 @@
     min-height: 100dvh;
     overflow-y: auto;
     overflow-x: hidden;
-    touch-action: pan-y;
-    overscroll-behavior-y: contain;
     -webkit-text-size-adjust: 100%;
     -webkit-tap-highlight-color: transparent;
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
-  }
-
-  .scroll-container {
-    overflow-y: auto;
-    -webkit-overflow-scrolling: touch;
-    touch-action: pan-y;
   }
 
   #root {
