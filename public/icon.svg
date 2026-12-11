@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="indufuku-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E1B4B" />
+      <stop offset="55%" stop-color="#7C2D12" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+    <linearGradient id="indufuku-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FDE68A" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#indufuku-bg)" />
+  <circle cx="256" cy="256" r="168" fill="none" stroke="url(#indufuku-gold)" stroke-width="14" opacity="0.9" />
+  <path d="M168 184 L208 184 L208 328 L168 328 Z" fill="#FFFFFF" />
+  <path d="M236 184 L274 184 L320 268 L320 184 L356 184 L356 328 L318 328 L272 244 L272 328 L236 328 Z" fill="url(#indufuku-gold)" />
+</svg>

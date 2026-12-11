@@ -1,0 +1,9 @@
+{
+  "appId": "com.indufuku.app",
+  "appName": "INDUFUKU",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "android": {
+    "backgroundColor": "#0F172A"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "lindufuku",
+  "description": "Plateforme INDUFUKUBET : paris sportifs multi-sports en direct, suivi TV, Casino Crash Aviator, défis phonétiques et portefeuille FCFA Mobile Money.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
