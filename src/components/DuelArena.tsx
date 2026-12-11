@@ -8,7 +8,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { CATEGORIES, DIFFICULTIES, LANGUAGES } from '../data/riddles';
+import { CATEGORIES, DIFFICULTIES, LANGUAGES, RIDDLE_PAID_PLAY_ENABLED } from '../data/riddles';
 import { ThemeConfig } from '../data/themes';
 import {
   AssistanceRequestRecord,
@@ -85,7 +85,7 @@ export function DuelArena({
   const [error, setError] = useState<string | null>(null);
 
   const parsedStake =
-    stakeInput.trim() === '' ? 0 : Math.floor(Number(stakeInput) || 0);
+    RIDDLE_PAID_PLAY_ENABLED ? Math.floor(Number(stakeInput) || 0) : 0;
   const duelStakeTooLow =
     stakeInput.trim() !== '' &&
     parsedStake > 0 &&
@@ -598,7 +598,7 @@ export function DuelArena({
           <div className="flex items-center gap-2">
             <Swords className="w-5 h-5" aria-hidden="true" />
             <h2 className="font-display text-xl font-bold">
-              Créer une partie privée / Duel
+              {RIDDLE_PAID_PLAY_ENABLED ? 'Créer une partie privée / Duel' : 'Créer un duel gratuit'}
             </h2>
           </div>
 
@@ -635,7 +635,11 @@ export function DuelArena({
               </select>
             </div>
 
-            <div className="space-y-1.5">
+            <fieldset
+              className="space-y-1.5"
+              hidden={!RIDDLE_PAID_PLAY_ENABLED}
+              disabled={!RIDDLE_PAID_PLAY_ENABLED}
+            >
               <label className="block text-xs font-semibold">
                 Mise FCFA (0 = Amical, min. {config.minBetFcfa} F)
               </label>
@@ -659,7 +663,7 @@ export function DuelArena({
                   Dépasse votre solde ({formatFcfa(user.availableFcfa)}).
                 </p>
               )}
-            </div>
+            </fieldset>
 
             <div className="space-y-1.5">
               <label className="block text-xs font-semibold">
@@ -712,8 +716,8 @@ export function DuelArena({
                         {d.guestUsername ? ` vs ${d.guestUsername}` : ' (En attente)'}
                       </div>
                       <div className={`text-xs ${theme.textSecondaryClass}`}>
-                        {d.category} · {d.difficulty} · Mise{' '}
-                        {formatFcfa(d.stakeFcfa)} · Statut :{' '}
+                        {d.category} · {d.difficulty} ·{' '}
+                        {d.stakeFcfa > 0 ? `Mise ${formatFcfa(d.stakeFcfa)}` : 'Gratuit'} · Statut :{' '}
                         <strong>{d.status}</strong>
                       </div>
                       {d.status === 'TERMINEE' && (
@@ -731,15 +735,17 @@ export function DuelArena({
                     </div>
 
                     <div className="flex flex-wrap gap-2 shrink-0">
-                      {d.status === 'EN_ATTENTE' && d.hostUserId !== user.id && (
-                        <button
-                          type="button"
-                          onClick={() => void handleJoinDuel(d)}
-                          className={`px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer ${theme.accentBgClass}`}
-                        >
-                          Rejoindre ({formatFcfa(d.stakeFcfa)})
-                        </button>
-                      )}
+                      {d.status === 'EN_ATTENTE' &&
+                        d.hostUserId !== user.id &&
+                        (RIDDLE_PAID_PLAY_ENABLED || d.stakeFcfa === 0) && (
+                          <button
+                            type="button"
+                            onClick={() => void handleJoinDuel(d)}
+                            className={`px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer ${theme.accentBgClass}`}
+                          >
+                            Rejoindre{d.stakeFcfa > 0 && ` (${formatFcfa(d.stakeFcfa)})`}
+                          </button>
+                        )}
                       {d.status === 'EN_ATTENTE' &&
                         (d.hostUserId === user.id ||
                           d.guestUserId === user.id) && (
